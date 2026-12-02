@@ -38,7 +38,7 @@ Eight git submodules, plus three folders of this repository.
 | [BlueBoat-Replanner](BlueBoat-Replanner/README.md) | Aspect-aware replanner; generates every survey type | Built; run once in Gazebo; never on the boat |
 | [SSS-Dataset-Aug-Studio](SSS-Dataset-Aug-Studio/README.md) | Offline augmentation of YOLO datasets | Optional; nothing depends on it |
 | [hub/](hub/README.md) | Desktop app that starts, watches and stops every app | Built |
-| [link_guardian/](link_guardian/README.md) | Brings the boat back if the laptop link is lost | Built; **tested on the boat** |
+| [link_guardian/](link_guardian/README.md) | Brings the boat back if the laptop link is lost, or (with MCS) before a weak WiFi link breaks | Built; loss return **tested on the boat**; weak-link return and Take back control (2026-12-02) tested offline only |
 | [tools/sim_record/](tools/sim_record/README.md) | Runs and records a simulated survey from the command line | Built |
 | Evaluation | Experiment evaluation | **Planned, not built** |
 
@@ -145,7 +145,10 @@ python3 -m blueboat_sss_sim.core.provenance --check   # exit 1 = stale install, 
 
 1. Boat in the water, Base Station WiFi up, laptop on its network.
 2. In **MCS**: *Launch Mission* → real robot, controller, path, motors. The link guardian
-   switches ON by itself; check its **GUARDIAN** box ([link_guardian/](link_guardian/README.md)).
+   switches ON by itself; check its **GUARDIAN** box and the **SIGNAL STRENGTH** box (the boat's
+   WiFi signal; the router password goes in MCS's `config.json`). If the guardian brings the boat
+   home (link lost, or a weak WiFi link), it keeps going until you press **Take back control**
+   ([link_guardian/](link_guardian/README.md)).
 3. In the **GCS**: pipeline, **START**, **Record**.
 4. End with MCS's **Stop Mission**. E-STOP, servo release and ending the mission are three
    separate buttons.

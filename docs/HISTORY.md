@@ -72,3 +72,19 @@ Control and MCS: skill `git-history`). Created 2026-11-18 (session 11) from the 
   (the trail restarts there; `LGRD_HOME`); only Set Home moves it (no more HOME move at run start / end). A path's
   safety way back is drawn whenever the path is shown, on its own map layer (ON by default). Offline tests pass
   (`link_guardian/test/`, MCS smoke); not yet tried on the boat (`link_guardian/README.md` §7 step 6).
+- **2026-12-02.** Owner order: the **weak-link monitor and return**. The guardian companion reads the boat's WiFi
+  signal from the Base Station router (`link_guardian/laptop/link_radio.py`, from the owner's `link_monitor.py`);
+  MCS shows it (SIGNAL STRENGTH box: bar, *-68 dBm · 64 % · FAIR*), warns at WEAK (banner + sound), paints where
+  the link was weak on the map (cleared by Clear Paths), and after 5 s BAD with the guardian ON holds the boat,
+  stops the motors and has the guardian drive it home while the link still carries the order (`LGRD_RTH`); 5 s
+  FAIR or better hands back, the boat holding, the run paused. The guardian's neutral delay goes from 3 s to 7 s.
+  BlueBoat-Control unchanged. Offline tests pass (Lua harness, `test_guardian_safety.py`, MCS `link ok`); the
+  dBm thresholds are the POC's rule of thumb; not yet tried on the boat (`link_guardian/README.md` §7 steps 7–9).
+  Same day: neutral 7 s; a refused return gives control back at once; the SIGNAL STRENGTH box's **?** window
+  sums up every behaviour of the boat and edits the laptop-side thresholds and timers.
+  Same day, third order: **control comes back only on Take back control** (one press, the boat holds where it
+  is, the run paused), never at the first heartbeat, also after a link-loss takeover; MCS warns once the link is
+  fine for 5 s. A full loss (no heartbeat, the boat off the WiFi) is the guardian's alone: MCS orders nothing.
+  No weak-link return while the boat is disarmed (the script refuses too). Turn OFF gives the boat back like
+  Take back control. The **?** window's **Apply guardian settings** writes the boat's neutral / takeover delays
+  (with confirmation and the autopilot's answer); the laptop keeps them as the reference of Check / Apply settings.

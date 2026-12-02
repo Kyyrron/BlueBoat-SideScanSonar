@@ -4,7 +4,11 @@ All our software runs on the laptop and steers the boat over the Base Station Wi
 drops, nothing steers the boat any more and it keeps its last thrust. The **Link Guardian** is a
 Lua script on the boat's autopilot (ArduPilot Rover): when the laptop goes silent it stops the
 thrusters, then drives the boat back along the path it came (or along a **safety way back** drawn
-for the run, §2), and hands it back as soon as the laptop is heard again.
+for the run, §2), until you press **Take back control** in MCS once the link is back (since
+2026-12-02; before, it handed back by itself at the first laptop heartbeat).
+
+Since 2026-12-02 MCS also watches the **WiFi signal** between the boat and the Base Station and
+sends the boat home **before** the link breaks (the **weak-link return**, §2).
 
 **ON by default in every real-robot session**, shown in the **GUARDIAN** box of MCS.
 Tested on the real boat.
@@ -15,9 +19,16 @@ Tested on the real boat.
 - `laptop/guardian.py`: its helper on the laptop. MCS starts `guardian.py watch` with every
   real-robot session; it switches the guardian ON, reports the **Guardian Home** (§2) and feeds
   the GUARDIAN box. Its other commands (`check`, `setup`, `on`, `off`, `reclaim`, `set_home`) are
-  what the box's buttons call; `safety_load` / `safety_clear` are sent by MCS at START RUN / STOP RUN.
+  what the box's buttons call; `safety_load` / `safety_clear` are sent by MCS at START RUN / STOP RUN,
+  `rth_start` / `rth_stop` by MCS's weak-link return, `guardian_params` by the SIGNAL STRENGTH
+  box's **?** window (**Apply guardian settings**: the neutral and takeover delays).
+- `laptop/link_radio.py` (2026-12-02): reads the boat's WiFi signal from the Base Station's router
+  (from the owner's `link_monitor.py`); `guardian.py watch` uses it and reports the reading to MCS.
+  Also a stand-alone tool: `python3 link_guardian/laptop/link_radio.py --password <router password>`
+  prints *Signal strength: -68 dBm (64 %)  FAIR* once a second.
 - `test/`: offline checks (no boat): `lua_harness.py` runs the real script against a simulated
-  autopilot, `test_guardian_safety.py` checks `guardian.py`'s upload logic (§7).
+  autopilot, `test_guardian_safety.py` checks `guardian.py`'s upload logic, the weak-link return
+  orders and `link_radio.py` against a fake router (§7).
 
 The script decides that the laptop is gone by watching the heartbeat MAVROS sends once a second
 (MAVLink system 1, component 191).
@@ -32,21 +43,76 @@ drive the boat later). From then on the script records the boat's **trail**: one
 
 | After | The boat |
 |---|---|
-| 0 – 3 s | Nothing changes: the thrusters keep the laptop's last command. |
-| **3 s** | **Thrusters to neutral**: zero thrust, the boat drifts to a stop (see below). |
+| 0 – 7 s | Nothing changes: the thrusters keep the laptop's last command. |
+| **7 s** | **Thrusters to neutral**: zero thrust, the boat drifts to a stop (see below). 3 s until 2026-12-02: short WiFi gaps no longer stop the boat. |
 | **15 s** | **Takeover**: the autopilot takes the thrusters, arms itself if needed (after an E-STOP, for example), and drives back along the trail, newest point first — or along the run's **safety way back** if it has one (below). |
 | at the Guardian Home (or the way back's last point) | **Holds position there** (LOITER) and waits. |
 
 If the trail is empty, the boat goes straight to HOME instead (RTL; HOME is kept on the Guardian
 Home, so it is the same point).
 
-**When the link comes back**, at the first heartbeat, at any point of the above:
+**When the link comes back:**
 
-- before 15 s: the laptop simply drives again;
-- after the takeover: the script hands back by itself (thrusters back to the laptop, mode
-  MANUAL). The run continues where it stopped. **Nothing to press.**
+- before 15 s: the laptop simply drives again (the thrusters are released at the first heartbeat);
+- after the takeover (since 2026-12-02): **the guardian keeps driving home.** MCS does nothing by
+  itself during the loss; once the link is fine again (heartbeat back, signal not WEAK, for 5 s)
+  it warns you (green banner, a rising sound, **Take back control** highlighted in the SIGNAL
+  STRENGTH box). **One press** of **Take back control** (that box or the GUARDIAN box) gives the
+  boat back: it holds where it is (HOLD, thrusters back to the laptop, MANUAL), the run stays
+  paused, the motors come back on; **Continue Original Mission** to go on. **Turn OFF** does the
+  same. Not pressed, the boat finishes the way home and LOITERs there.
 
 A second loss later drives back from where the first one stopped.
+
+### Before the link drops: the weak-link return (2026-12-02)
+
+`guardian.py watch` reads, once a second, how strongly the Base Station's WiFi router
+(192.168.2.3) receives the boat, in dBm (the router's management interface, the same value as its
+web page). MCS shows it in the **SIGNAL STRENGTH** box (top-left of the map) as a bar from 0 %
+(red) to 100 % (green) and the words of the owner's test script:
+
+| Signal | Level | MCS |
+|---|---|---|
+| ≥ −65 dBm | **GOOD** | green bar |
+| −65 … −75 dBm | **FAIR** | amber bar |
+| −75 … −82 dBm | **WEAK - risky** | red bar, **banner + sound**, red area on the map |
+| < −82 dBm | **BAD - loss likely** | as WEAK, and the 5 s count below |
+| the boat missing from the router | **NO BOAT on the WiFi** | as WEAK, **no** return (a full loss) |
+| autopilot heartbeat silent > 3 s | (Heartbeat row *SILENT*) | as WEAK (warning, red area), **no** return |
+
+The % only rescales dBm (−100 dBm = 0 %, −50 dBm or better = 100 %). These thresholds are a rule
+of thumb, **not yet checked on our boat**; they are MCS settings (`"link": {...}` in
+`~/.config/blueboat_mcs/config.json`).
+
+- **Warning:** the first time the link gets WEAK (again after 30 s not weak): a big red banner on
+  the map and a sound. Click the banner to hide it.
+- **Red area:** every place the boat was while the link was WEAK or worse is painted translucent
+  red on the map (darker where BAD). It cannot be switched off; **Clear Paths** clears it.
+- **Weak-link return:** **5 s continuously BAD** (a measured signal, the boat still heard) while
+  the guardian is ON and the boat armed → MCS holds the boat where it is (a Manual Target: a run
+  is paused), stops the motors (`disable`: thrusters at neutral) and asks the script to take over
+  **now** (`LGRD_RTH = 1`). The script answers *weak link - returning (laptop)* and drives home
+  exactly as after a loss (safety way back or trail, LOITER at the end) — **while the link still
+  carries the order**. Banner *WEAK-LINK RETURN*, a second sound.
+- **Control back:** the boat keeps driving home until you take it back. Once the link is fine
+  for 5 s (heartbeat here, signal not WEAK, or unreadable), MCS warns you (*LINK FINE AGAIN*, a
+  rising sound, **Take back control** highlighted). One press: MCS moves the hold target to where
+  the boat is and orders the hand-back (`LGRD_RTH = 3`); the script answers *control back -
+  laptop order* (HOLD, thrusters back to the laptop, MANUAL); MCS re-opens the motors (`enable`).
+  The boat **keeps station there, the run stays paused**: you decide (**Continue Original
+  Mission**, STOP RUN, arrows).
+- **A full loss is the guardian's alone:** with no heartbeat, or the boat off the router, MCS
+  warns but orders nothing; the timers above apply (neutral 7 s, takeover 15 s), then the same
+  offer once the link is fine. A return in progress simply continues.
+- **The operator wins:** with an E-STOP latched, or the boat disarmed, there is no return (the
+  banner only warns; the script refuses too: *return refused: boat disarmed*). An **E-STOP**
+  during a return cancels it: the guardian gives the boat back, the boat stays stopped,
+  **Motors back ON** (SIGNAL STRENGTH box) re-opens the motors at the boat's position.
+  **Turn OFF** during a return is a Take back control. The return is armed again after 5 s of
+  good link. While the script is in charge it never re-arms a boat the operator disarmed
+  (*stopped by operator - waiting*).
+- **No data is not weak:** if the router cannot be read (wrong password, unreachable) the bar is
+  grey with *NO DATA* and the **Router** row says why; only the heartbeat rule still counts.
 
 ### Guardian Home and Set Home
 
@@ -83,7 +149,7 @@ will hold**. It is saved with the pattern.
   position keeping after its end). Outside a run, the trail as above.
 - **What the boat does on a takeover:** it goes to the **point of the way back closest to it**
   (straight there), follows the way back **in the drawn order** to its last point, and LOITERs
-  there. A hand-back works as above; a second loss re-joins at the new closest point.
+  there. Take back control works as above; a second loss re-joins at the new closest point.
 - **On the MCS map** it is drawn like in the designer (dashed orange line, its points, *LOITER*
   at its end) whenever its path is the mission shown: the next run's, the running one's, or a
   Gazebo launch's. Layer *Safety way back (guardian)*, ON by default.
@@ -97,7 +163,7 @@ will hold**. It is saved with the pattern.
 
 ### What "neutral", HOLD and LOITER mean
 
-- **Neutral (from 3 s)** = the script sends **1500 µs (zero thrust)** to both thrusters in place
+- **Neutral (from 7 s)** = the script sends **1500 µs (zero thrust)** to both thrusters in place
   of the laptop's last command.
   - It is **not an emergency stop**: the autopilot stays armed, nothing latches, nothing has to be
     released. The laptop's next command simply takes over again.
@@ -118,8 +184,8 @@ On the shore, props off or boat out of the water.
 1. Start a real-robot session in MCS. The GUARDIAN box says *NOT INSTALLED* (expected).
 2. Press **Apply settings**. It turns on Lua scripting (`SCR_ENABLE = 1`) and sets ArduPilot's own
    failsafe as a backstop that fires later than the guardian (`FS_GCS_ENABLE = 1`,
-   `FS_ACTION = 1` RTL, `FS_GCS_TIMEOUT = 20`, `FS_THR_ENABLE = 0`). Keep `ARMING_CHECK`
-   non-zero.
+   `FS_ACTION = 1` RTL, `FS_GCS_TIMEOUT = 20`, `FS_THR_ENABLE = 0`), and the guardian's
+   `LGRD_TIMEOUT = 15`, `LGRD_NEUTRAL = 7` once the script runs. Keep `ARMING_CHECK` non-zero.
 3. Turn Off Connection, then restart the autopilot: BlueOS (`http://192.168.2.2`) →
    *Autopilot Firmware* → *Restart Autopilot*.
 4. Upload the script: BlueOS → *File Browser* → put `autopilot/link_guardian.lua` in the
@@ -127,7 +193,13 @@ On the shore, props off or boat out of the water.
    `ardupilot_logs/firmware/scripts/` (newer - to try first).
 5. Restart the autopilot again.
 6. Start a session, press **Apply settings** once more. The box must show
-   **ON — retraces its path after 15 s without this laptop** and Setup **READY**.
+   **ON — retraces its path after 15 s without this laptop** and Setup **READY** (its tooltip:
+   *Weak-link return: supported*).
+7. **Router password** (weak-link return): put the Base Station router's admin password in
+   `~/.config/blueboat_mcs/config.json` on the laptop, never in a repository:
+   `{"link": {"router_password": "<password>"}}`. It reaches `guardian.py` in its environment,
+   never on a command line. The SIGNAL STRENGTH box then shows dBm; *router login refused* means
+   the password is wrong.
 
 **To update the script:** upload the new file over the old one, restart the autopilot, press
 **Apply settings**, then re-test (§7).
@@ -144,7 +216,12 @@ Nothing to do. Before the boat leaves, read the GUARDIAN box:
 | **ON — autopilot disarmed: arms itself on link loss** | Press **Arm again** (no run active) so a pre-arm problem shows now. *PreArm:* messages say why. |
 | **OFF — the boat will NOT return** | Press **Turn ON**. |
 | **NOT INSTALLED / NOT READY** | See §3 and the Setup row's tooltip. |
-| **LINK LOST / TAKEN OVER** | Wait: it hands back by itself. If *TAKEN OVER* stays once the link is back, press **Take back control**. |
+| **LINK LOST / TAKEN OVER** | The guardian drives home. Once the link is fine, MCS warns: press **Take back control** (one press). |
+| **RETURNING — weak link…** | The weak-link return (§2): it drives home until **Take back control** (offered once the link is fine); E-STOP stops it. |
+
+And the **SIGNAL STRENGTH** box (top-left of the map): **Auto-return** *armed — after 5 s BAD*
+is the normal state; *off: …* says why the boat would not be brought back (guardian OFF, E-STOP,
+boat disarmed, old script); **Router** must not say *login refused* / *unreachable*.
 
 **Ending the session.** *Turn Off Connection* asks: **Guardian OFF + disarm** (usual: the boat
 stays where it is), **Keep ON** (the boat comes back by itself after 15 s), or **Cancel**.
@@ -155,14 +232,22 @@ stays where it is), **Keep ON** (the boat comes back by itself after 15 s), or *
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `LGRD_NEUTRAL` | 3 s | Silence before neutral thrust (0 = off; keep below `LGRD_TIMEOUT`). |
+| `LGRD_NEUTRAL` | 7 s | Silence before neutral thrust (0 = off; keep below `LGRD_TIMEOUT`). 3 s until 2026-12-02: a value saved on the autopilot stays, so press **Apply settings** after updating the script. |
 | `LGRD_TIMEOUT` | 15 s | Silence before the takeover. |
+
+These two are set from MCS (2026-12-02): SIGNAL STRENGTH box → **?** → **Settings (laptop)** →
+*On the boat*: **Apply guardian settings** asks for confirmation, `guardian.py` writes them, reads
+them back (and raises `FS_GCS_TIMEOUT` if ArduPilot's own failsafe would fire first) and the window
+says what came back. Refused during a run or while the guardian drives. The values are kept in
+MCS's `config.json` (`"guardian": {"neutral_s", "timeout_s"}`) and become what **Check** compares
+with and **Apply settings** writes.
 | `LGRD_TRAIL_D` | 2 m | Distance between trail points. |
 | `LGRD_RADIUS` | 3 m | A trail point counts as reached (keep above `LGRD_TRAIL_D`). |
 | `LGRD_PT_MAX` | 60 s | A point not reached in this time is skipped (longer for a long leg: 2 × its length / `WP_SPEED`). |
 | `LGRD_SAFE` | 0 | Safety way back: 0 none, 1 asked by the laptop, 2 loaded and checked, −1 invalid. Reset at every boot. Set by `guardian.py`, not by hand. |
 | `LGRD_SAFE_N` | 0 | Number of points of the uploaded way back. |
 | `LGRD_HOME` | 0 | Set Home: 1 = set it here, 3 = report it (both from `guardian.py`); the script answers 0 (done) or −1 (refused). Reset at every boot. Not by hand. |
+| `LGRD_RTH` | 0 | Weak-link return: 1 = take over now (from `guardian.py`, MCS's order); the script answers 2 (returning) or −1 (refused: guardian not ON, laptop not heard yet, boat disarmed). **3 = give control back** (Take back control, Turn OFF, the cancel after an E-STOP; since 2026-12-02 the only hand-back besides `LGRD_ON = 0`, also after a link-loss takeover); the script answers 0 (*control back - laptop order*, or *nothing to hand back*). Reset at every boot. Not by hand, except **3 in QGroundControl** gives the boat back when the laptop is dead. |
 | `LGRD_ENABLE` | 1 | Master switch; 0 = off at once. |
 | `LGRD_ON` | 0 | Set by MCS each session; reset at every autopilot boot. |
 | `LGRD_SYSID` / `LGRD_COMPID` | 1 / 191 | Identity of the laptop's MAVROS heartbeat. |
@@ -171,7 +256,16 @@ Drive-back speed is `WP_SPEED`, RTL speed `RTL_SPEED`: keep both slow in enclose
 
 ## 6. Limits
 
-- **The first 3 s keep the last thrust.** With the guardian OFF, nothing ever stops the boat.
+- **The first 7 s keep the last thrust** (about 3.5 m at 0.5 m/s, or 7 s of a turn). The weak-link
+  return only covers a link that **fades**; a sudden total loss (Base Station power, laptop WiFi
+  card) still has these 7 s. With the guardian OFF, nothing ever stops the boat.
+- **Weak-link return:** needs the router readable (its password in MCS's config) and the current
+  script; its dBm thresholds are not yet checked on our boat. Which station is the boat: the
+  router's only one, else the one whose address is the boat's (`192.168.2.2`, `.92`, `.93`, `.94`),
+  else `link.boat_mac`. If the laptop dies during a return, the boat finishes it and LOITERs; the
+  next session's **Take back control** (or `LGRD_RTH = 3` in QGroundControl) gives it back.
+- **Control comes back only on Take back control** (or Turn OFF / E-STOP): a boat the guardian
+  drives home keeps going even with a perfect link until someone presses it.
 - **It goes back to the Guardian Home** (where the guardian came ON, or the last Set Home), not
   to the run start, and only over water the boat already crossed since then.
 - **It needs a GPS fix and passing pre-arm checks** to arm. Otherwise it waits in HOLD (thrusters
@@ -190,19 +284,41 @@ Drive-back speed is `WP_SPEED`, RTL speed `RTL_SPEED`: keep both slow in enclose
 
 Props removed, QGroundControl's *MAVLink Inspector → `SERVO_OUTPUT_RAW`* open.
 
-1. Start a short run, cut the Base Station power for 25 s. Expect *thrusters neutral* at 3 s
+1. Start a short run, cut the Base Station power for 25 s. Expect *thrusters neutral* at 7 s
    (`servo1_raw` / `servo3_raw` = 1500), *taking over* at 15 s, then *retracing the path* and
    *holding*. **While holding, both must read 1500 ± 100 µs**; about 1100 is a failure.
-2. Restore power: *laptop back - mission resumed*, run continuing, box back to ON.
-3. Repeat after an E-STOP: *disarmed - arming it*, *armed*, then the drive back.
-4. Cut for 8 s only: *thrusters neutral*, then *thrusters released*, no takeover.
+2. Restore power: the boat **keeps driving home** (*laptop back - press Take back control*);
+   5 s later MCS warns (*LINK FINE AGAIN*, a rising sound, **Take back control** highlighted).
+   Press it once: *control back - laptop order*, MANUAL, the boat holds there, the run paused;
+   **Continue Original Mission**; box back to ON.
+3. Repeat after an E-STOP: *disarmed - arming it*, *armed*, then the drive back. (A weak-link
+   return is refused while disarmed: *return refused: boat disarmed*.)
+4. Cut for 12 s only: *thrusters neutral* at 7 s, then *thrusters released*, no takeover.
 5. **Safety way back:** draw a short one on a GPS-anchored pattern, start a run; the **Way back**
    row must say *safety way back (N pts)*. Cut the power: at 15 s *safety way back from pt k/N*;
    the boat goes to the closest point, follows the way back and holds at its end (*end of way back
-   - holding*). Restore power: hand-back as in step 2. After STOP RUN the row says *its own trail*.
+   - holding*). Restore power: Take back control as in step 2. After STOP RUN the row says *its own trail*.
 6. **Set Home:** with no safety way back, drive a little, press **Set Home**: the HOME row says
    *Set Home · …* and the green *Guardian Home* point moves to the boat. Drive 20 m away, cut the
    power: the boat retraces to that point (*back at path start - holding*) and LOITERs on it.
+7. **Weak-link return, at the dock** (props off; no need to drive out of range): start a
+   session; in the SIGNAL STRENGTH box's **?** → **Settings (laptop)**, raise the thresholds
+   above the dock's signal, e.g. GOOD −20, FAIR −30, WEAK −40 dBm, **Apply and save**; start a
+   run. Expect the WEAK banner and sound, the red area under the boat, then 5 s
+   later *WEAK-LINK RETURN* (second sound), the run paused, *weak link - returning (laptop)* and
+   the servo outputs from the autopilot. It keeps driving home. Press **Take back control**
+   (once): *control back - laptop order*, mode MANUAL, the motors back on, the boat keeps
+   station. Afterwards **Defaults** → **Apply and save** in the same window.
+8. **E-STOP during a return** (same setup): *CANCELLED*, the boat stays stopped and is not re-armed
+   (the guardian gives the boat back: *control back - laptop order*); **Motors back ON** re-opens
+   the motors. **Clear Paths** empties the red area; START RUN does not.
+9. **Apply guardian settings:** **?** → *On the boat*, e.g. 8 s / 15 s → **Apply guardian
+   settings** → confirm: *Written on the autopilot — written and read back…*; **Check** then
+   compares with 8 s. Put back 7 s / 15 s the same way.
+10. **On the water**, slowly away from the Base Station until BAD: the boat comes back by itself;
+   once the link is fine for 5 s MCS warns; **Take back control**, the boat holds there, the run
+   paused; **Continue Original Mission** resumes it. Note the dBm where the link really drops: it
+   sets the thresholds.
 
 **Offline, before going to the boat** (no hardware needed):
 
@@ -211,6 +327,9 @@ python3 -m venv /tmp/luavenv && /tmp/luavenv/bin/pip install lupa      # once
 /tmp/luavenv/bin/python link_guardian/test/lua_harness.py              # ALL SCENARIOS PASSED
 source ~/ros2_ws/install/setup.bash && python3 link_guardian/test/test_guardian_safety.py
 ```
+
+On the laptop, connected to the boat, the router reading alone (the owner's test, no MCS needed):
+`python3 link_guardian/laptop/link_radio.py --password <router password>`.
 
 ## 8. Troubleshooting
 
@@ -221,10 +340,19 @@ source ~/ros2_ws/install/setup.bash && python3 link_guardian/test/test_guardian_
 | *thrusters neutral* while the link is fine | Heartbeats arrive late: raise `LGRD_NEUTRAL`. |
 | Takeover while the laptop is fine | WiFi drops over 15 s: move the Base Station. |
 | Idle near 1100 µs after a takeover | Thrust range not set (§6). Report it with the dataflash log (`LGRD` records). |
-| Box stays *TAKEN OVER* | Press **Take back control**; check Setup for *Script version*. |
+| Box stays *TAKEN OVER* | Normal until you press **Take back control** (one press). If it stays after that, check Setup for *Script version*. |
 | Boat stops at every trail point | `LGRD_RADIUS` too small against `LGRD_TRAIL_D`. |
 | Way back: *script too old (no LGRD_SAFE)* | Upload the current `link_guardian.lua` (§3, *To update the script*). |
 | Way back: *mission read back differs* / *upload refused* | Start the run again; if it repeats, check the WiFi link. The trail is used meanwhile. |
 | *Safety way back* tool greyed in the designer | The pattern is not GPS-anchored: *Set GPS Origin…* first. |
 | **Set Home** greyed: *no Set Home* | Upload the current `link_guardian.lua` (no `LGRD_HOME` on the autopilot). |
 | *set home refused: no position* | No GPS fix yet on the autopilot. |
+| SIGNAL STRENGTH: *router login refused* | Set `"link": {"router_password": ...}` in `~/.config/blueboat_mcs/config.json`, restart the session. |
+| SIGNAL STRENGTH: *router unreachable* | The laptop does not reach 192.168.2.3 (Base Station cable / WiFi), or `link.router_host` is wrong. |
+| Router row: *N stations on the Base Station WiFi* | Another device is on the Base Station WiFi: set the boat radio's MAC in `link.boat_mac`. |
+| Auto-return *off: old script* | Upload the current `link_guardian.lua` (no `LGRD_RTH` on the autopilot). |
+| *return refused: …* | The guardian was not ON, the script had not heard the laptop yet, or the boat was disarmed. The return is over and you get control back at once: the boat holds where it is (run paused), motors on; bring it back yourself. |
+| *RETURNING* stays after the link is good | Normal: it drives home until **Take back control** (offered once the link is fine for 5 s). |
+| *Control not back after 15 s* | The hand-back order did not get through: press **Take back control** again; else `LGRD_RTH = 3` in QGroundControl. |
+| Apply guardian settings: *NOT written: …* | The reason follows: a run is active (STOP RUN first), the guardian drives (take back control first), an old script (upload it), or no answer (link). |
+| Returns at the dock with a good signal | The thresholds are too high (§7 step 7 left in place?): **?** → **Settings (laptop)** → **Defaults** → **Apply and save**. |

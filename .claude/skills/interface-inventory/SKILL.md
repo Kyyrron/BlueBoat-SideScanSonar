@@ -33,6 +33,13 @@ intermittent launch failures (`mavros_router`:
 `link[1000] open failed: DeviceError:udp:bind: Address already in use`); close QGC or pass
 `fcu_url:=` with another port.
 
+(2026-12-02) Not MAVROS, but the same boat link: the **Base Station's WiFi router** (MikroTik,
+`192.168.2.3`, RouterOS API plain TCP **8728**, login `admin` + the password in MCS's
+`config.json` `"link"` section) is read once a second by `guardian.py watch`
+(`link_guardian/laptop/link_radio.py`): `/interface/wireless/registration-table/print =stats=`
+(or `/interface/wifi/...`), the boat's row's `signal-strength` in dBm. Read only; nothing is
+written to the router.
+
 The sim's `mavros_shim_node` (on by default) republishes `/blueboat/odom` under MAVROS names
 for tooling written against them (`simCLAUDE.md` §3.2): `/mavros/global_position/global`
 (BEST_EFFORT), `/mavros/global_position/compass_hdg`, `/mavros/imu/data`,

@@ -134,3 +134,41 @@ no longer follows the mission-path checkbox (its own layer) and is drawn before 
 (owner's answer: only Set Home moves the Home). The guardian gained `LGRD_HOME`, `set_home`, the Guardian Home
 announcement, first-point-kept thinning, the end-point arrival radius (`WP_RADIUS` + 0.5 m), and lost the HOME
 moves at run start / end. BlueBoat-Control was not edited.
+
+**On 2026-12-02 the user ordered the weak-link monitor** (MCS, "probably Control", the guardian): the boat's WiFi
+signal as the Base Station router reports it (the owner's POC `link_monitor.py`), shown in MCS with the POC's
+words, a warning, a red map area, and a return home after 5 s of a bad link; the guardian's neutral delay 3 s → 7 s (owner, 10 s first, then 7 s the same day).
+Owner answers the same day: hold after the hand-back (the operator decides), armed whenever the guardian is ON, warn
+at WEAK / return at BAD / hand back at FAIR or better, the operator wins (E-STOP blocks, E-STOP / Take back control
+cancel), alarm at every new weak episode. MCS additions: `LinkConfig` (`AppConfig.link`), `core/link.py`
+(`sample`, `LinkSupervisor`, `LinkArea`), `GuardianReadout.link` / `.rth` and the *RETURNING — weak link* state line,
+`launch_manager.guardian_env` (router settings and password in the companion's environment; its argv unchanged),
+`DataStore.fcu_heartbeat_t` / `link_area`, `SessionState.link_return` / `link_motors_held` (two START RUN blockers),
+`CommandCenter.link_motors_off` / `link_motors_on` (`disable` / `enable`), `gui/link_box.py` (SIGNAL STRENGTH),
+`gui/link_alert.py`, `MapView.link_area` / `show_link_banner`, `theme.C_LINK_*`, `MainWindow._refresh_link`, the
+smoke block `link ok`. **Behaviour changes by that order:** Clear Paths also empties the weak-link area (its status
+text says so); the Apply-settings question lists `LGRD_NEUTRAL=7`; Take back control / Turn OFF also cancel a
+weak-link return. The guardian gained `laptop/link_radio.py`, `LGRD_RTH` (take over now / hand back on the
+laptop's order, no re-arm of an operator stop while the link is up), `LGRD_NEUTRAL` default 7 (and in
+`RECOMMENDED`), `rth_start` / `rth_stop` on their own thread, the status `link` / `rth` blocks. BlueBoat-Control was
+not edited (the `disable` / `enable` tokens and the Manual Target pause already existed).
+Same day, second order: neutral 7 s (not 10); a refused return gives control back at once ("we should be in
+control whenever we can"); a **?** in the SIGNAL STRENGTH box opens `gui/dialogs/link_help_dialog.py` (the
+summary of every behaviour, `core/link.behaviour_summary`, and the laptop-side settings `core/link.SETTINGS`,
+saved by the new `config/settings.save_section`; `AppConfig.load` now records `cfg.source_path`, not a field).
+The guardian's check reports `neutral` (additive).
+Same day, third order (owner): "in full loss, pc side shouldn't attempt to get control"; once the link is fine
+"we have to be warned that the control is fine and that we can take it back in one press quickly … don't stop
+the way back home on the first heartbeat, wait until we press take back control"; "apply guardian settings"
+in the window, with confirmation feedback. Answers: no return while disarmed (warning only), Take back control =
+hold where it is, run paused; Turn OFF during a guardian drive = Take back control; the window's delays are the
+laptop's reference. **Behaviour changes by that order:** the script no longer hands back at the first
+heartbeat (a link-loss takeover included) — `LGRD_RTH = 3` (Take back control, Turn OFF, the E-STOP cancel) or
+`LGRD_ON = 0` only; `LGRD_RTH = 0` no longer hands back; a weak-link return is refused while disarmed; OFF
+hands back any takeover. `guardian.py`: `reclaim` / `off` / `rth_stop` write 3, no stale-return hand-back at
+start, the `guardian_params` command, `set_reference` / `BLUEBOAT_GUARDIAN`. MCS: `LinkSample.bad` is a
+measured BAD only (heartbeat silence and NO BOAT warn only), `LinkSample.fine`, `ReturnInputs.armed` /
+`guardian_in_charge`, `LinkSupervisor.take_back` / `takeover_active` / `offer` (no automatic `rth_stop`), the
+GUARDIAN box's Take back control without its question, the SIGNAL STRENGTH box's **Take back control**, the
+`link_good` sound, `GuardianConfig.neutral_s` / `timeout_s`, the window's *On the boat* section
+(`guardian_apply_requested`, `show_guardian_result`), `MainWindow._on_guardian_params`.

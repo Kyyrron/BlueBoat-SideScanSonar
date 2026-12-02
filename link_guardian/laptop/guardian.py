@@ -11,8 +11,9 @@ drives everything else from its GUARDIAN box; the subcommands also work from a t
     guardian.py check [--json]  read-only: installed, configured, ready?
     guardian.py setup           write the recommended ArduPilot failsafe parameters
     guardian.py on | off        set the session flag LGRD_ON on the autopilot
-    guardian.py reclaim         manual fallback: give control back to our stack (the script
-                                does it by itself as soon as the laptop is heard again)
+    guardian.py reclaim         Take back control: the script gives the boat back to our
+                                stack (since 2026-12-02 only on this order or at OFF, never
+                                by itself at the first heartbeat)
     guardian.py set-home        Guardian Home = the boat's position now (the trail restarts
                                 there: a link loss brings the boat back to this point)
     guardian.py watch           session companion (started by MCS): keeps the guardian ON,
@@ -20,6 +21,13 @@ drives everything else from its GUARDIAN box; the subcommands also work from a t
                                 script announces), obeys /link_guardian/command (including
                                 set_home, and safety_load / safety_clear: the run's safety way
                                 back, uploaded as the autopilot's mission - README §2)
+
+Weak link (2026-12-02): `watch` also reads the WiFi link as the Base Station's router sees
+it (link_radio.py, settings from MCS in the environment) and publishes it ("link"), and
+obeys MCS's weak-link return orders rth_start / rth_stop (LGRD_RTH 1 / 3; README §2), on a
+thread of their own so they never wait behind another command. The boat's delays chosen on
+the laptop (MCS's "?" window, BLUEBOAT_GUARDIAN in the environment, and the command
+guardian_params) are the reference of Check and setup.
 
 The Guardian Home (2026-11-26) is the script's: where the guardian came ON, or where the
 operator pressed Set Home. The script keeps ArduPilot's HOME on it; nothing here moves HOME
@@ -35,12 +43,14 @@ Run it from a terminal with the workspace sourced:
 
 import argparse
 import json
+import os
 import queue
 import sys
 import threading
 import time
 from collections import deque
 
+import link_radio  # beside this file (the script's own folder is on sys.path)
 import rclpy
 from mavros_msgs.msg import HomePosition, State, StatusText, Waypoint, WaypointList
 from mavros_msgs.srv import ParamPull, SetMode, WaypointPull, WaypointPush
@@ -66,15 +76,66 @@ RECOMMENDED = [
     ("FS_THR_ENABLE", 0, "warn", ("no RC receiver on the boat: the radio failsafe would "
                                   "fire while armed (set 1 only with a hand transmitter)")),
     ("LGRD_TIMEOUT", 15, "warn", "s of laptop silence before the guardian retraces the path"),
+    ("LGRD_NEUTRAL", 7, "warn", ("s of laptop silence before neutral thrust (2026-12-02, "
+                                  "was 3: rides out short WiFi gaps)")),
 ]
 OPTIONAL_PARAMS = {"FS_GCS_TIMEOUT"}     # absent on older firmware
-SCRIPT_PARAMS = {"LGRD_TIMEOUT"}         # exist only once the script runs
+SCRIPT_PARAMS = {"LGRD_TIMEOUT", "LGRD_NEUTRAL"}   # exist only once the script runs
 # Verified by `check` only, never written by `setup` (a bitmask the owner may have tuned).
 ARMING_CHECK_WHY = ("0 disables Rover's pre-arm motor check, which is what refuses arming on "
                     "passthrough and before the thrusters' output range is set (README §6)")
 # Created by the script itself on its first run.
 GUARDIAN_PARAMS = ["LGRD_ENABLE", "LGRD_ON", "LGRD_SYSID", "LGRD_COMPID", "LGRD_DETECT",
-                   "LGRD_NEUTRAL", "LGRD_TRAIL_D", "LGRD_SAFE", "LGRD_HOME"]
+                   "LGRD_NEUTRAL", "LGRD_TRAIL_D", "LGRD_SAFE", "LGRD_HOME", "LGRD_RTH"]
+
+def reference_problem(neutral, timeout):
+    """Why (neutral, timeout) cannot be the boat's delays, or None."""
+    try:
+        neutral, timeout = float(neutral), float(timeout)
+    except (TypeError, ValueError):
+        return "neutral and takeover delays must be numbers"
+    if not NEUTRAL_RANGE_S[0] <= neutral <= NEUTRAL_RANGE_S[1]:
+        return f"neutral delay between {NEUTRAL_RANGE_S[0]:g} and {NEUTRAL_RANGE_S[1]:g} s"
+    if not TIMEOUT_RANGE_S[0] <= timeout <= TIMEOUT_RANGE_S[1]:
+        return f"takeover delay between {TIMEOUT_RANGE_S[0]:g} and {TIMEOUT_RANGE_S[1]:g} s"
+    if neutral != 0 and neutral >= timeout:
+        return "the neutral delay must be shorter than the takeover delay (or 0 = off)"
+    return None
+
+
+def set_reference(neutral, timeout):
+    """Make (neutral, timeout) the recommended LGRD_NEUTRAL / LGRD_TIMEOUT (and keep
+    FS_GCS_TIMEOUT's recommendation above the takeover). Raises ValueError."""
+    problem = reference_problem(neutral, timeout)
+    if problem:
+        raise ValueError(problem)
+    neutral, timeout = float(neutral), float(timeout)
+    for i, (name, _want, level, why) in enumerate(RECOMMENDED):
+        if name == "LGRD_NEUTRAL":
+            RECOMMENDED[i] = (name, neutral, level, why)
+        elif name == "LGRD_TIMEOUT":
+            RECOMMENDED[i] = (name, timeout, level, why)
+        elif name == "FS_GCS_TIMEOUT":
+            RECOMMENDED[i] = (name, max(20.0, timeout + FS_MARGIN_S), level,
+                              f"backstop fires after the guardian (LGRD_TIMEOUT {timeout:g} s)")
+
+
+def reference_from_env(environ=None):
+    """The laptop's chosen delays from ``BLUEBOAT_GUARDIAN`` ({"neutral_s", "timeout_s"});
+    None when absent. Raises ValueError when present but invalid."""
+    raw = (os.environ if environ is None else environ).get(GUARDIAN_ENV)
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+        ref = float(d["neutral_s"]), float(d["timeout_s"])
+    except (ValueError, KeyError, TypeError) as e:
+        raise ValueError(f"{GUARDIAN_ENV} unreadable: {e}") from e
+    problem = reference_problem(*ref)
+    if problem:
+        raise ValueError(problem)
+    return ref
+
 
 # Safety way back (2026-11-25): uploaded as the autopilot's mission, item 0 = HOME
 # placeholder, items 1..N = NAV_WAYPOINT. Limits match link_guardian.lua.
@@ -88,6 +149,27 @@ SAFE_READY_TIMEOUT_S = 10.0        # wait for the script's "way back ... ready"
 HOME_SET, HOME_REPORT, HOME_REFUSED = 1, 3, -1
 HOME_TIMEOUT_S = 5.0
 HOME_SOURCES = {"on": "guardian ON", "set": "Set Home"}
+
+# Weak-link return (2026-12-02): LGRD_RTH 1 = take over now (MCS's order after 5 s of a
+# bad signal, the link still up); the script answers 2 (returning) or -1 (refused); 3 =
+# give control back (Take back control, Turn OFF, the cancel after an E-STOP): the script
+# hands back (it no longer does at the first heartbeat) and answers 0.
+RTH_NONE, RTH_REQ, RTH_ACTIVE, RTH_REFUSED, RTH_HANDBACK = 0, 1, 2, -1, 3
+RTH_ANSWER_S = 3.0           # wait for the script's line after each write
+RTH_RETRY_S = 1.0            # between two attempts
+RTH_DEADLINE_S = 10.0        # give up an order after this (MCS sends it again)
+HB_FRESH_S = 3.0             # the autopilot counts as heard within this (link_monitor's rule)
+RTH_LINE_PREFIXES = ("LinkGuard: weak link", "LinkGuard: weak-link return",
+                     "LinkGuard: return refused", "LinkGuard: guardian OFF - control back",
+                     "LinkGuard: stopped by operator", "LinkGuard: control back",
+                     "LinkGuard: laptop back - press")
+
+# (2026-12-02) The boat's delays, chosen on the laptop (MCS's "?" window): what Check
+# compares with and Apply settings writes. MCS passes them in the environment.
+GUARDIAN_ENV = "BLUEBOAT_GUARDIAN"
+NEUTRAL_RANGE_S = (0.0, 60.0)
+TIMEOUT_RANGE_S = (5.0, 120.0)
+FS_MARGIN_S = 5.0          # FS_GCS_TIMEOUT kept at least this far above LGRD_TIMEOUT
 
 # Thruster mapping, identical to blueboat_control's param_set.py.
 RCIN1_PASSTHROUGH, RCIN3_PASSTHROUGH = 51, 53     # 'override' (our stack drives)
@@ -107,6 +189,7 @@ class Guardian(Node):
     def __init__(self):
         super().__init__("link_guardian")
         self.state = None            # mavros_msgs/State
+        self.state_t = None          # time.monotonic() of the last State with connected=True
         self.home = None             # mavros_msgs/HomePosition
         self.run_state = None        # dict from /blueboat/run_state
         self.param_mode = None       # '' / 'override' / 'default' from param_set
@@ -134,6 +217,10 @@ class Guardian(Node):
         self.mavros_get_cli = self.create_client(GetParameters, "/mavros/get_parameters")
         self.wp_push_cli = self.create_client(WaypointPush, "/mavros/mission/push")
         self.wp_pull_cli = self.create_client(WaypointPull, "/mavros/mission/pull")
+        # The weak-link return's own clients: its thread never shares a client (and its
+        # pending requests) with the command worker.
+        self.rth_get_cli = self.create_client(GetParameters, "/mavros/param/get_parameters")
+        self.rth_set_cli = self.create_client(SetParameters, "/mavros/param/set_parameters")
         self.status_pub = self.create_publisher(String, STATUS_TOPIC, 10)
 
         self._executor = SingleThreadedExecutor()
@@ -157,6 +244,10 @@ class Guardian(Node):
     # ---------------- subscriptions (executor thread; never block here) ----------------
     def _on_state(self, msg):
         self.state = msg
+        # MAVROS publishes State on every autopilot heartbeat - and once more with
+        # connected=False when its own timeout fires: only the former is a heartbeat.
+        if msg.connected:
+            self.state_t = time.monotonic()
 
     def _on_home(self, msg):
         self.home = msg
@@ -202,6 +293,14 @@ class Guardian(Node):
     def run_running(self):
         return bool(self.run_state and self.run_state.get("state") == "running")
 
+    def hb_age(self):
+        """Seconds since the autopilot's last heartbeat (MAVROS State), None before one."""
+        return None if self.state_t is None else time.monotonic() - self.state_t
+
+    def hb_fresh(self):
+        age = self.hb_age()
+        return age is not None and age <= HB_FRESH_S
+
     # ---------------- blocking helpers (main or worker thread) ----------------
     def call(self, client, request, timeout=10.0):
         if not client.wait_for_service(timeout_sec=min(timeout, 5.0)):
@@ -230,11 +329,11 @@ class Guardian(Node):
         if not res.success:
             raise RuntimeError("parameter pull from the autopilot failed")
 
-    def get_params(self, names):
+    def get_params(self, names, cli=None):
         """{name: value or None (missing)} - values as int or float (mavros cache)."""
         req = GetParameters.Request()
         req.names = list(names)
-        res = self.call(self.get_cli, req)
+        res = self.call(cli or self.get_cli, req)
         out = {}
         for name, v in zip(names, res.values):
             if v.type == ParameterType.PARAMETER_INTEGER:
@@ -245,10 +344,10 @@ class Guardian(Node):
                 out[name] = None
         return out
 
-    def set_param(self, name, value):
+    def set_param(self, name, value, get_cli=None, set_cli=None):
         """Set one autopilot parameter, keeping its existing type. MAVROS only reports
         success once the autopilot has echoed the value. Returns the read-back."""
-        current = self.get_params([name])[name]
+        current = self.get_params([name], cli=get_cli)[name]
         if current is None:
             raise RuntimeError(f"{name} does not exist on this autopilot")
         pv = ParameterValue()
@@ -263,10 +362,10 @@ class Guardian(Node):
         p.value = pv
         req = SetParameters.Request()
         req.parameters = [p]
-        res = self.call(self.set_cli, req, timeout=15.0)
+        res = self.call(set_cli or self.set_cli, req, timeout=15.0)
         if not res.results[0].successful:
             raise RuntimeError(f"autopilot refused {name}={value}: {res.results[0].reason}")
-        return self.get_params([name])[name]
+        return self.get_params([name], cli=get_cli)[name]
 
     def set_mode(self, mode):
         req = SetMode.Request()
@@ -303,8 +402,8 @@ def op_check(node, pull=True):
     servo1, armed, mode}. Raises only when MAVROS itself is unreachable."""
     if pull:
         node.pull_params()
-    names = ([n for n, *_ in RECOMMENDED] + GUARDIAN_PARAMS
-             + ["ARMING_CHECK", "SERVO1_FUNCTION", "SERVO3_FUNCTION"])
+    names = list(dict.fromkeys([n for n, *_ in RECOMMENDED] + GUARDIAN_PARAMS
+                               + ["ARMING_CHECK", "SERVO1_FUNCTION", "SERVO3_FUNCTION"]))
     v = node.get_params(names)
     items = []
 
@@ -355,6 +454,10 @@ def op_check(node, pull=True):
              "supported" if v["LGRD_SAFE"] is not None else
              "older script: a link loss always retraces the trail; upload the current "
              "link_guardian.lua and restart the autopilot")
+        item("Weak-link return", "ok" if v["LGRD_RTH"] is not None else "warn",
+             "supported" if v["LGRD_RTH"] is not None else
+             "older script: no return on a weak link (only after a loss); upload the "
+             "current link_guardian.lua and restart the autopilot")
 
     # ArduPilot's own failsafe must not beat the guardian to it.
     fs, timeout = v["FS_GCS_TIMEOUT"], v["LGRD_TIMEOUT"]
@@ -386,8 +489,11 @@ def op_check(node, pull=True):
             "guardian_on": (v["LGRD_ON"] >= 1) if v["LGRD_ON"] is not None else None,
             "servo1": v["SERVO1_FUNCTION"], "servo3": v["SERVO3_FUNCTION"],
             "timeout": v["LGRD_TIMEOUT"],
+            "neutral": v["LGRD_NEUTRAL"],
             "retrace": v["LGRD_TRAIL_D"] is not None,
             "set_home": v["LGRD_HOME"] is not None,
+            "rth": v["LGRD_RTH"] is not None,
+            "rth_value": v["LGRD_RTH"],
             "armed": bool(node.state and node.state.armed),
             "mode": node.state.mode if node.state else None, "t": time.time()}
 
@@ -411,6 +517,42 @@ def op_setup(node):
     return not failed, detail + ". If SCR_ENABLE was 0, restart the autopilot."
 
 
+def op_guardian_params(node, neutral, timeout):
+    """(2026-12-02) Write the boat's delays chosen on the laptop (MCS's "?" window:
+    Apply guardian settings), read them back, and make them the reference of Check and
+    Apply settings. FS_GCS_TIMEOUT is raised when it would fire before the takeover."""
+    problem = reference_problem(neutral, timeout)
+    if problem:
+        return False, problem
+    neutral, timeout = float(neutral), float(timeout)
+    if node.run_running:
+        return False, "a run is active - stop it first"
+    st = node.state
+    if st is not None and st.armed and st.mode in AUTONOMOUS_MODES:
+        return False, f"the boat is in {st.mode} (the guardian drives?): take back control first"
+    node.pull_params()
+    v = node.get_params(["LGRD_NEUTRAL", "LGRD_TIMEOUT", "FS_GCS_TIMEOUT"])
+    if v["LGRD_NEUTRAL"] is None or v["LGRD_TIMEOUT"] is None:
+        return False, ("the script on the autopilot has no LGRD_NEUTRAL / LGRD_TIMEOUT: "
+                       "upload the current link_guardian.lua")
+    notes = ""
+    fs = v["FS_GCS_TIMEOUT"]
+    if fs is not None and float(fs) <= timeout:
+        want = timeout + FS_MARGIN_S
+        got = node.set_param("FS_GCS_TIMEOUT", want)
+        notes = f"; FS_GCS_TIMEOUT {_fmt(fs)} -> {_fmt(got)} s (ArduPilot's backstop after it)"
+    node.set_param("LGRD_NEUTRAL", neutral)
+    node.set_param("LGRD_TIMEOUT", timeout)
+    back = node.get_params(["LGRD_NEUTRAL", "LGRD_TIMEOUT"])
+    if (back["LGRD_NEUTRAL"] is None or back["LGRD_TIMEOUT"] is None
+            or float(back["LGRD_NEUTRAL"]) != neutral or float(back["LGRD_TIMEOUT"]) != timeout):
+        return False, (f"read back LGRD_NEUTRAL {_fmt(back['LGRD_NEUTRAL'])}, LGRD_TIMEOUT "
+                       f"{_fmt(back['LGRD_TIMEOUT'])}: not what was written")
+    set_reference(neutral, timeout)
+    return True, (f"written and read back: neutral after {neutral:g} s, takeover after "
+                  f"{timeout:g} s{notes}")
+
+
 def op_flag(node, on):
     got = node.set_param("LGRD_ON", 1 if on else 0)
     ok = (got >= 1) == on
@@ -418,12 +560,21 @@ def op_flag(node, on):
 
 
 def op_reclaim(node, force=False):
-    # The script does this itself on the laptop's first heartbeat; this is the manual
-    # fallback. An active run goes on, on purpose (2026-10-28) - `force` is kept for
-    # the CLI and older stations.
+    # Take back control. Since 2026-12-02 the current script hands back only on the
+    # laptop's order (LGRD_RTH = 3), never at the first heartbeat: order it first. The
+    # rest is the fallback (an older script, or ArduPilot's own failsafe in charge).
+    # `force` is kept for the CLI and older stations.
     mode = node.param_mode if node.param_mode in ("override", "default") else "override"
     servo = ((RCIN1_PASSTHROUGH, RCIN3_PASSTHROUGH) if mode == "override"
              else (THROTTLE_RIGHT, THROTTLE_LEFT))
+    rth = node.get_params(["LGRD_RTH"]).get("LGRD_RTH")
+    if rth is not None:
+        node.set_param("LGRD_RTH", RTH_HANDBACK)
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end:
+            if node.state is not None and node.state.mode == "MANUAL":
+                return True, "the script handed control back (MANUAL)"
+            time.sleep(0.1)
     node.set_mode("HOLD")
     node.pull_params()
     for name, val in (("SERVO1_FUNCTION", servo[0]), ("SERVO3_FUNCTION", servo[1])):
@@ -578,6 +729,72 @@ def op_set_home(node, wait_text):
                   "the trail restarts from it"), home
 
 
+class RthPort:
+    """get_params / set_param for the weak-link return, on the node's own rth_* clients
+    (the return's thread runs beside the command worker)."""
+
+    def __init__(self, node):
+        self.node = node
+
+    def get_params(self, names):
+        return self.node.get_params(names, cli=self.node.rth_get_cli)
+
+    def set_param(self, name, value):
+        return self.node.set_param(name, value, get_cli=self.node.rth_get_cli,
+                                   set_cli=self.node.rth_set_cli)
+
+
+def _strip(text):
+    return text.replace("LinkGuard: ", "")
+
+
+def op_rth(port, on, wait_text, still_wanted=lambda: True, hb_ok=lambda: True,
+           deadline_s=RTH_DEADLINE_S, retry_s=RTH_RETRY_S):
+    """The weak-link return (2026-12-02). ``on``: ask the script to take over now
+    (LGRD_RTH = 1; it answers "weak link - returning (laptop)" and 2, or "return
+    refused: ..." and -1). Off: give control back (LGRD_RTH = 3; the script answers
+    "control back - laptop order", or "... nothing to hand back", and 0).
+
+    Retried every ``retry_s`` until ``deadline_s`` (a write may be lost on a weak link;
+    a repeated 1 makes the script repeat its line). ``still_wanted()`` False stops at
+    once (a newer order). A start is attempted only while ``hb_ok()`` (the autopilot heard
+    recently: with the link gone the script's own timers act anyway). ``wait_text(t)``
+    returns the script's next weak-link line or None. Returns (ok, detail); detail "superseded" when
+    ``still_wanted()`` turned False."""
+    end = time.monotonic() + deadline_s
+    last = "no attempt"
+    while True:
+        if not still_wanted():
+            return False, "superseded"
+        try:
+            if port.get_params(["LGRD_RTH"])["LGRD_RTH"] is None:
+                return False, "the script on the autopilot is too old (no LGRD_RTH)"
+            if on and not hb_ok():
+                last = "no heartbeat from the autopilot (the guardian's own timers apply)"
+            elif on:
+                port.set_param("LGRD_RTH", RTH_REQ)
+                answer = wait_text(RTH_ANSWER_S)
+                if answer is not None and "returning" in answer:
+                    return True, _strip(answer)
+                if answer is not None and "refused" in answer:
+                    return False, _strip(answer)
+                last = "the script did not answer"
+            else:
+                port.set_param("LGRD_RTH", RTH_HANDBACK)
+                answer = wait_text(RTH_ANSWER_S)
+                if answer is not None and "control back" in answer:
+                    return True, _strip(answer)
+                got = port.get_params(["LGRD_RTH"])["LGRD_RTH"]
+                if got is not None and int(got) == RTH_NONE:      # its line was lost
+                    return True, "LGRD_RTH back to 0: control with the station"
+                last = f"the script did not answer (LGRD_RTH reads {_fmt(got)})"
+        except RuntimeError as e:
+            last = str(e)
+        if time.monotonic() + retry_s > end:
+            return False, last
+        time.sleep(retry_s)
+
+
 # ======================================================================
 #  CLI commands
 # ======================================================================
@@ -648,11 +865,27 @@ class Watch:
         self.safety = {"state": "none", "n": 0, "run": None, "detail": ""}
         self.safety_text = queue.Queue()   # the script's "way back ..." messages
         self.jobs = queue.Queue()
+        # Weak-link return (2026-12-02): MCS's latest order and where it stands. Its own
+        # thread (rth_worker), never the job queue: a way-back upload or a check can hold
+        # the worker for over a minute.
+        self.want_rth = False
+        self.rth_seq = None
+        self.rth = {"state": "idle", "detail": "", "seq": None}
+        self.rth_text = queue.Queue()      # the script's weak-link lines
+        self.rth_wake = threading.Event()
+        # The Base Station router's view of the link (started by run(), never here).
+        self.radio = None
         node.on_command = self._on_command
         node.on_text = self._on_text
 
     # -- inputs from the executor thread --
     def _on_command(self, cmd):
+        if cmd.get("cmd") in ("rth_start", "rth_stop"):
+            # The latest order wins at once (a stop aborts a start still retrying).
+            self.want_rth = cmd["cmd"] == "rth_start"
+            self.rth_seq = cmd.get("seq")
+            self.rth_wake.set()
+            return
         self.jobs.put(cmd)
 
     def _on_text(self, text):
@@ -663,6 +896,12 @@ class Watch:
             self.next_ensure = 0.0
             if self.want_safety is not None:
                 self._set_safety("loading", "autopilot restarted: loading it again")
+            if self.want_rth:          # it reset LGRD_RTH too: ask again
+                self.rth["state"] = "starting"
+                self.rth_wake.set()
+        if text.startswith(RTH_LINE_PREFIXES):
+            self.rth_text.put(text)
+            self._rth_line(text)
         if text.startswith("LinkGuard: way back") and "cleared" not in text:
             self.safety_text.put(text)
         # The Guardian Home (2026-11-26).
@@ -676,6 +915,75 @@ class Watch:
             if text == "LinkGuard: home none":
                 self.guardian_home = None
             self.home_text.put(text)
+
+    # -- weak-link return --
+    def _rth_line(self, text):
+        """The script's weak-link lines also move the reported state (a line may arrive
+        while no order is being executed: a reboot, an operator stop)."""
+        if "weak link - returning" in text and self.want_rth:
+            self.rth.update(state="returning", detail=_strip(text))
+        elif ("return over" in text or "control back" in text) and not self.want_rth:
+            self.rth.update(state="idle", detail=_strip(text))
+        elif "stopped by operator" in text or "laptop back - press" in text:
+            self.rth.update(detail=_strip(text))
+
+    def _wait_rth_text(self, timeout):
+        try:
+            return self.rth_text.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def rth_worker(self, port=None):
+        port = port or RthPort(self.node)
+        done = (False, None)                 # (want, seq) of the last order carried out
+        while True:
+            self.rth_wake.wait(timeout=1.0)
+            self.rth_wake.clear()
+            want, seq = self.want_rth, self.rth_seq
+            if (want, seq) == done and not (want and self.rth["state"] == "starting"):
+                continue
+            self.rth.update(state="starting" if want else "stopping", detail="", seq=seq)
+            while not self.rth_text.empty():     # stale lines
+                self.rth_text.get_nowait()
+            try:
+                ok, detail = op_rth(
+                    port, want, self._wait_rth_text,
+                    still_wanted=lambda w=want, q=seq: (self.want_rth, self.rth_seq) == (w, q),
+                    hb_ok=self.node.hb_fresh)
+            except Exception as e:  # noqa: BLE001 - any failure is reported to the station
+                ok, detail = False, str(e)
+            if detail == "superseded":
+                self.rth_wake.set()             # carry out the newer order now
+                continue
+            if want:
+                state = "returning" if ok else ("refused" if "refused" in detail else "failed")
+            else:
+                state = "idle" if ok else "failed"
+            self.rth.update(state=state, detail=detail, seq=seq)
+            (self.log.info if ok else self.log.error)(
+                f"weak-link return {'start' if want else 'stop'}: {detail}")
+            done = (want, seq)
+
+    def _rth_active(self):
+        return self.want_rth or self.rth["state"] in ("starting", "returning", "stopping")
+
+    def _cancel_rth(self, why, timeout=6.0):
+        """Take back control / OFF: order the hand-back (LGRD_RTH = 3; since 2026-12-02
+        the script hands back only then, a link-loss takeover included) through the
+        return's own thread. True when the script answered (or has no LGRD_RTH: nothing
+        to order)."""
+        if not (self.check or {}).get("rth"):
+            return True
+        seq = f"{why}-{time.monotonic():.3f}"
+        self.want_rth = False
+        self.rth_seq = seq
+        self.rth_wake.set()
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.rth["state"] in ("idle", "failed") and self.rth.get("seq") == seq:
+                return self.rth["state"] == "idle"
+            time.sleep(0.1)
+        return False
 
     def _wait_home_text(self, timeout):
         try:
@@ -734,7 +1042,7 @@ class Watch:
         n = self.node
         name = job["cmd"]
         if name in ("ensure", "check", "setup", "on", "off", "reclaim", "safety_load",
-                    "safety_clear", "set_home") and not n.connected:
+                    "safety_clear", "set_home", "guardian_params") and not n.connected:
             if name == "safety_load":
                 self._set_safety("failed", "autopilot not connected")
             return False, "autopilot not connected"
@@ -762,12 +1070,28 @@ class Watch:
             ok, detail = op_setup(n)
             self.check = op_check(n, pull=False)
             return ok, detail
+        if name == "guardian_params":
+            ok, detail = op_guardian_params(n, job.get("neutral"), job.get("timeout"))
+            self.check = op_check(n, pull=False)
+            return ok, detail
+        if name == "off":
+            # Control back first (the script also hands back at OFF).
+            self._cancel_rth("off", timeout=3.0)
         if name in ("on", "off"):
             self.want_on = name == "on"
             ok, detail = op_flag(n, self.want_on)
             self.guardian_on = self.want_on if ok else self.guardian_on
             return ok, detail
         if name == "reclaim":
+            # Take back control (2026-12-02: with Turn OFF, the only hand-back): ordered
+            # through the return's thread (LGRD_RTH = 3); op_reclaim is the fallback (an
+            # older script, ArduPilot's own failsafe in charge).
+            if (self.check or {}).get("rth") and self._cancel_rth("reclaim"):
+                end = time.monotonic() + 3.0
+                while time.monotonic() < end:
+                    if n.state is not None and n.state.mode == "MANUAL":
+                        return True, self.rth.get("detail") or "control back (MANUAL)"
+                    time.sleep(0.1)
             return op_reclaim(n, force=bool(job.get("force")))
         if name == "set_home":
             while not self.home_text.empty():      # stale lines
@@ -805,6 +1129,21 @@ class Watch:
     # -- main loop --
     def run(self):
         threading.Thread(target=self.worker, daemon=True).start()
+        threading.Thread(target=self.rth_worker, daemon=True).start()
+        try:
+            ref = reference_from_env()
+        except ValueError as e:
+            ref = None
+            self.log.error(f"the laptop's guardian delays ignored: {e}")
+        if ref is not None:
+            set_reference(*ref)
+            self.log.info(f"Guardian delays chosen on the laptop: neutral {ref[0]:g} s, "
+                          f"takeover {ref[1]:g} s (Check / Apply settings).")
+        self.radio = link_radio.poller_from_env()
+        if self.radio is not None:
+            self.radio.start()
+            self.log.info(f"Reading the WiFi link from the Base Station router "
+                          f"{self.radio.api.host}:{self.radio.api.port}.")
         self.log.info("Guardian companion running (guardian ON by default).")
         last_status = 0.0
         while rclpy.ok():
@@ -853,10 +1192,13 @@ class Watch:
         # Home now moves only with Set Home, and the script owns it.)
 
         if st.mode != self.last_mode:
-            if st.mode in AUTONOMOUS_MODES and st.connected and self.busy != "reclaim":
+            if st.mode in AUTONOMOUS_MODES and st.connected and self.want_rth:
+                log.warning(f"Boat is in {st.mode}: weak-link return (this laptop's order); "
+                            "it drives home until Take back control.")
+            elif st.mode in AUTONOMOUS_MODES and st.connected and self.busy != "reclaim":
                 log.error(f"Boat is in {st.mode}: the guardian (or an ArduPilot failsafe) "
-                          "is in control. The guardian hands control back by itself once it "
-                          "hears this laptop; Take back control is the fallback.")
+                          "is in control. It keeps driving home until Take back control "
+                          "(since 2026-12-02 it no longer hands back by itself).")
             self.last_mode = st.mode
 
     def publish_status(self):
@@ -882,8 +1224,20 @@ class Watch:
             "busy": self.busy,
             "ack": self.ack,
             "safety": self.safety,
+            # 2026-12-02: the link as the Base Station router sees it, and the weak-link
+            # return (raw values; MCS classifies and decides).
+            "link": self.link_report(),
+            "rth": dict(self.rth, want=self.want_rth),
         })
         n.status_pub.publish(msg)
+
+    def link_report(self):
+        rep = (self.radio.snapshot() if self.radio is not None
+               else {"state": link_radio.OFF, "dbm": None, "clients": 0, "mac": "",
+                     "warning": "", "detail": "router not polled", "age_s": None})
+        age = self.node.hb_age()
+        rep["hb_age"] = None if age is None else round(age, 2)
+        return rep
 
 
 def cmd_set_home(node, args):

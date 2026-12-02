@@ -103,16 +103,18 @@ build". In documents "robot-side" / "on the boat" never locate software: name th
 Lua script copied onto the autopilot — autopilot configuration, not a ROS node. While its
 session flag `LGRD_ON` is set (by the laptop for every real-robot session; reset at every
 autopilot boot) and MAVROS's heartbeat (ROS 2 MAVROS: **sys 1 / comp 191**) has been silent
-for `LGRD_NEUTRAL` s (3) it holds the passthrough thrusters at neutral (RC override 1500 —
+for `LGRD_NEUTRAL` s (**7**, was 3 until 2026-12-02) it holds the passthrough thrusters at neutral (RC override 1500 —
 with no RC receiver ArduPilot otherwise keeps the last laptop command), and after
 `LGRD_TIMEOUT` s (**15**, was 5 until 2026-10-28) it switches `SERVO1/3_FUNCTION` from
 passthrough to 74/73, **arms the autopilot itself** if needed (ArduPilot refuses to arm on
 passthrough; first attempt 3.5 s after the switch, so Rover's disarmed 1 Hz loop has set the
 ±1000 thruster range), and **retraces the boat's own trail** in reverse in GUIDED (recorded
 in the script's memory every 2 m while the guardian is ON, armed or not, whatever the station
-drives; RTL only as fallback). On the laptop's **first heartbeat** it hands control back
-itself — HOLD → the saved passthrough mapping → MANUAL — so the run goes on with no operator
-action (owner, 2026-10-28; MCS "Take back control" is a fallback). Its
+drives; RTL only as fallback). Since 2026-12-02 (owner) it keeps driving home after the link
+comes back, until the operator presses MCS's **Take back control** (one press; MCS warns once the
+link is fine for 5 s) or turns it OFF: `LGRD_RTH = 3` → HOLD → the saved passthrough mapping →
+MANUAL; MCS holds the boat where it is, the run paused (from 2026-10-28 to 2026-12-02 it handed
+back by itself at the laptop's first heartbeat and the run went on). Its
 laptop companion `link_guardian/laptop/guardian.py` (plain script, not a colcon package) is
 started by MCS with every real-robot launch: sets the flag, reports the **Guardian Home**
 (the trail's first point: where the guardian came ON, or the operator's **Set Home**, owner
@@ -120,7 +122,21 @@ started by MCS with every real-robot launch: sets the flag, reports the **Guardi
 (Owner, 2026-11-25) During a run of a GPS-anchored designer path that carries a hand-drawn
 **safety way back**, a takeover follows that instead of the trail: from its point closest to the
 boat to its last point, LOITER there; `guardian.py` uploads it at START RUN as the autopilot's
-mission (`LGRD_SAFE`), clears it at STOP RUN. Design, setup and test ladder:
+mission (`LGRD_SAFE`), clears it at STOP RUN. (Owner, 2026-12-02) **Weak-link return:**
+`guardian.py watch` also reads the boat's WiFi signal from the Base Station's router (MikroTik,
+RouterOS API on 192.168.2.3:8728, `link_guardian/laptop/link_radio.py`) and reports it raw in
+`/link_guardian/status` (`link`); MCS classifies it (GOOD ≥ −65 dBm, FAIR ≥ −75, WEAK ≥ −82, BAD
+below; heartbeat silent > 3 s or the boat off the WiFi = a full loss: warning only, the station
+orders nothing), shows it (SIGNAL STRENGTH box, banner and sound, a red weak-link area on the map)
+and, after 5 s of a measured BAD signal with the guardian ON and the boat armed, holds the boat (a
+Manual Target: the run pauses), closes the motor gate (`disable`) and sends `rth_start`:
+`guardian.py` sets `LGRD_RTH = 1` and the script takes over **while the link is still up** (same
+route as a loss takeover; refused while disarmed). It drives home until **Take back control**
+(`reclaim` → `LGRD_RTH = 3`), offered once the link is fine for 5 s; MCS then re-opens the gate
+(`enable`, never with an E-STOP latched or in a session without motors); the boat holds, the run
+stays paused. An E-STOP cancels a return (hand-back, motors stay off); Turn OFF is a Take back
+control. The boat's two delays (`LGRD_NEUTRAL` / `LGRD_TIMEOUT`) are chosen in MCS's "?" window
+(**Apply guardian settings** → `guardian_params`). Design, setup and test ladder:
 `link_guardian/README.md`.
 
 | Module | Produces |

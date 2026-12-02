@@ -74,7 +74,9 @@ boat. `/blueboat_ws` never existed in this project**; never expect, suggest or d
 deployment is a stale `~/ros2_ws/install` (rebuild with `colcon build`). In documents "robot-side" / "on the
 boat" never locate software: name the node, or say "in a real-robot run". The one exception (owner,
 2026-10-14) is the link guardian's Lua script, copied onto the autopilot as autopilot configuration; its
-behaviour (`LGRD_ON`, neutral after 3 s, return along the trail after 15 s, automatic hand-back) is in
+behaviour (`LGRD_ON`, neutral after 7 s (3 s until 2026-12-02), return along the trail after 15 s,
+hand-back on MCS's Take back control (automatic at the first heartbeat until 2026-12-02); since
+2026-12-02 also MCS's weak-link return through `LGRD_RTH`) is in
 `link_guardian/README.md` and `docs/DESIGN.md` §1.1.
 
 ## 2. Workspace and build order

@@ -20,7 +20,8 @@ What it does
        every boot and whenever the guardian goes from OFF to ON (one trail per session).
        1000 points at most; when full, every other point is dropped and the spacing
        doubles, so the whole path is kept, coarser.
-    4. Laptop silent for LGRD_NEUTRAL seconds (default 3): hold the thrusters at neutral.
+    4. Laptop silent for LGRD_NEUTRAL seconds (default 7, was 3 until 2026-12-02): hold
+       the thrusters at neutral.
        Our stack drives them through RC passthrough (SERVO1/3_FUNCTION = 51/53) with RC
        overrides, and with no RC receiver on the boat ArduPilot keeps the LAST override
        value forever once the laptop stops sending - the boat would keep its last thrust.
@@ -43,13 +44,25 @@ What it does
          c'. SAFETY WAY BACK instead of (c), during a run of a GPS-anchored pattern that
             has one (LGRD_SAFE = 2, see below): join the way back at the point closest to
             the boat, follow its points in order to the last one, LOITER there.
-    6. When the link comes back (first laptop heartbeat) the guardian hands control back
-       at once: HOLD, SERVO1/3_FUNCTION back to what they were before the takeover,
-       MANUAL. The station's RC override then drives again, so the run (or manual
-       target) continues where the laptop left it - no operator action. The trail is cut
-       back to the point reached, so a second loss retraces from there. A disarm while
-       the laptop is connected (the operator's E-STOP) never triggers anything; a disarm
-       nobody could have sent (link down) is undone.
+    6. When the link comes back the guardian KEEPS DRIVING HOME (since 2026-12-02; until
+       then it handed back at the first laptop heartbeat). It says "laptop back - press
+       Take back control" and hands back only on the laptop's order, LGRD_RTH = 3
+       (MCS's Take back control, Turn OFF, or the cancel after an E-STOP; heard only
+       while the laptop's heartbeat arrives): HOLD, SERVO1/3_FUNCTION back to what they
+       were before the takeover, MANUAL, then LGRD_RTH = 0 and "control back - laptop
+       order". Turning the guardian OFF while it is in charge also hands back. The trail
+       is cut back to the point reached, so a second loss retraces from there. A disarm
+       while the laptop is connected (the operator's E-STOP) is never undone; a disarm
+       nobody could have sent (link down) is. A link back before LGRD_TIMEOUT (thrusters
+       only at neutral) is released at the first heartbeat, as before.
+    7. WEAK-LINK RETURN (2026-12-02): the laptop measures the WiFi signal (the Base
+       Station router's dBm) and, after 5 s of a bad signal with its heartbeat still
+       arriving, sets LGRD_RTH = 1. The script then takes over at once exactly as in 5
+       (same route: trail or safety way back, LOITER at the end) and answers
+       LGRD_RTH = 2; it ends as in 6 (LGRD_RTH = 3). Refused (LGRD_RTH = -1, "return
+       refused: ...") while the guardian is not ON, before the laptop was heard, or
+       while the boat is DISARMED (owner: a disarmed boat is the operator's; a real loss
+       still arms it as in 5b). A real link loss during the return changes nothing.
 
 Thruster output range (why the arming waits)
   For 73/74 Rover must scale each output channel -1000..+1000 (0 = 1500 us, stopped). It
@@ -87,8 +100,8 @@ Parameters (appear after the first boot with the script; see README.md):
   LGRD_SRV3_FN  73    SERVO3_FUNCTION on takeover (ThrottleLeft)
   LGRD_DETECT   1     1 = watch the laptop heartbeat itself (recommended)
                       0 = use ArduPilot's own GCS-heartbeat time (gcs:last_seen)
-  LGRD_NEUTRAL  3     s of laptop silence before holding the thrusters at neutral;
-                      0 = off. Keep it below LGRD_TIMEOUT.
+  LGRD_NEUTRAL  7     s of laptop silence before holding the thrusters at neutral;
+                      0 = off. Keep it below LGRD_TIMEOUT. (3 until 2026-12-02)
   LGRD_TRAIL_D  2     m between two trail points (the spacing doubles when it is full)
   LGRD_PT_MAX   60    s to reach one point before skipping to the next (longer for a
                       long leg: 2 x leg / WP_SPEED)
@@ -97,6 +110,11 @@ Parameters (appear after the first boot with the script; see README.md):
   LGRD_SAFE_N   0     number of points the laptop uploaded
   LGRD_HOME     0     Set Home: 1 = set it here (laptop), 3 = report it (laptop); the script
                       answers 0 (done) or -1 (refused). Reset to 0 at every boot.
+  LGRD_RTH      0     weak-link return and hand-back: 1 = return asked by the laptop,
+                      2 = returning (this script's answer), -1 = refused, 3 = the laptop
+                      takes control back (Take back control); 0 = none (the script sets
+                      it after a hand-back). Reset to 0 at every boot. Set by the laptop
+                      (guardian.py), never by hand.
 (LGRD_STAGE1 / WAIT / S1_MAX, table entries 3-5, existed until 2026-10-28; the retrace
 replaced them. Their entries are not reused.)
 
@@ -167,18 +185,20 @@ local P_SRV1_FN = bind_add_param("SRV1_FN", 9, 74)
 local P_SRV3_FN = bind_add_param("SRV3_FN", 10, 73)
 local P_DETECT  = bind_add_param("DETECT",  11, 1)
 local P_ON      = bind_add_param("ON",      12, 0)
-local P_NEUTRAL = bind_add_param("NEUTRAL", 13, 3)
+local P_NEUTRAL = bind_add_param("NEUTRAL", 13, 7)    -- 3 until 2026-12-02
 local P_TRAIL_D = bind_add_param("TRAIL_D", 14, 2)
 local P_PT_MAX  = bind_add_param("PT_MAX",  15, 60)
 local P_SAFE    = bind_add_param("SAFE",    16, 0)
 local P_SAFE_N  = bind_add_param("SAFE_N",  17, 0)
 local P_HOME    = bind_add_param("HOME",    18, 0)
+local P_RTH     = bind_add_param("RTH",     19, 0)    -- 2026-12-02; only 20 is left
 
 -- A session flag must never outlive the session: every boot starts OFF until the
 -- laptop sets it again (runtime value only; the laptop's own set is what is saved).
 param:set(PARAM_PREFIX .. "ON", 0)
 param:set(PARAM_PREFIX .. "SAFE", 0)    -- likewise: a way back belongs to one run
 param:set(PARAM_PREFIX .. "HOME", 0)    -- no Set Home request survives a reboot
+param:set(PARAM_PREFIX .. "RTH", 0)     -- nor a weak-link return order
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -580,6 +600,9 @@ local arm_start_ms = nil
 local arm_not_before_ms = 0
 local last_arm_try_ms = 0
 local last_arm_report_ms = 0
+local rth_takeover = false   -- the takeover in progress was asked by the laptop (LGRD_RTH)
+local op_stop_said = false   -- "stopped by operator" already said for this disarm
+local wait_said = false      -- "waiting for Take back control" said since the link came back
 
 local function set_state(s, age)
   if s == state then return end
@@ -690,9 +713,11 @@ local function start_arming(age)
   say(SEV_CRITICAL, "disarmed - arming it")
 end
 
-local function takeover(age)
+-- `text`: the laptop's weak-link return says its own line (LGRD_RTH); a link loss the
+-- usual one.
+local function takeover(age, text)
   neutral_active = false
-  say(SEV_CRITICAL, string.format("link lost %.0f s - taking over", age / 1000))
+  say(SEV_CRITICAL, text or string.format("link lost %.0f s - taking over", age / 1000))
   -- The station's mapping (passthrough), given back when the laptop returns.
   local s1, s3 = param:get("SERVO1_FUNCTION"), param:get("SERVO3_FUNCTION")
   if s1 ~= nil and s3 ~= nil and not on_autopilot_functions() then
@@ -719,7 +744,8 @@ end
 
 -- The laptop is back: give the boat straight back to the station (HOLD, its servo
 -- mapping, MANUAL - what `guardian.py reclaim` does), so the run goes on by itself.
-local function resume(age)
+-- `text`: the end of a weak-link return says its own line.
+local function resume(age, text)
   if route and route.trail then
     if state == "retrace" and retrace_i then
       trail_cut(retrace_i)
@@ -744,9 +770,32 @@ local function resume(age)
   retrace_i = nil
   route = nil
   neutral_active = false
+  rth_takeover = false
+  op_stop_said = false
+  wait_said = false
   set_state("watch", age)
-  say(SEV_NOTICE, "laptop back - mission resumed")
+  say(SEV_NOTICE, text or "control back")
 end
+
+-- The laptop's weak-link return order (2026-12-02): LGRD_RTH 1 = asked, 2 = returning
+-- (our answer), -1 = refused, 0 = none / hand back.
+local function rth_value()
+  return math.floor(P_RTH:get())
+end
+
+local function set_rth(v)
+  param:set(PARAM_PREFIX .. "RTH", v)
+end
+
+local function refuse_rth(why)
+  set_rth(-1)
+  say(SEV_WARNING, "return refused: " .. why)
+end
+
+local RTH_TEXT = "weak link - returning (laptop)"
+local RTH_HANDBACK = 3                       -- the laptop's Take back control
+local HANDBACK_TEXT = "control back - laptop order"
+local NOTHING_TEXT = "control back - nothing to hand back"
 
 -- While the link is down, something else (ArduPilot's own GCS/RC failsafe) may switch
 -- the mode; put ours back, at most every 2 s.
@@ -817,12 +866,27 @@ local function update()
 
   if P_ENABLE:get() < 1 or P_ON:get() < 1 then
     if state ~= "idle" then
+      -- A weak-link return is the laptop's order, and OFF comes from the laptop too:
+      -- give the thrusters back to it before standing down.
+      if state ~= "watch" then
+        resume(nil, "guardian OFF - control back")
+      end
       say(SEV_WARNING, P_ENABLE:get() < 1 and "LGRD_ENABLE=0 - standing down"
                                           or "guardian OFF (LGRD_ON=0)")
     end
     neutral_active = false
     set_state("idle")
     update_home_request(false, nil)
+    -- No return order may wait for the next ON.
+    local rth = rth_value()
+    if rth == 1 then
+      refuse_rth("guardian not ON")
+    elseif rth == RTH_HANDBACK then
+      set_rth(0)
+      say(SEV_NOTICE, NOTHING_TEXT)
+    elseif rth == 2 then
+      set_rth(0)
+    end
     return
   end
 
@@ -839,6 +903,11 @@ local function update()
           P_TIMEOUT:get(), armed and "" or ", disarmed"))
     else
       update_home_request(false, nil)
+      if rth_value() == 1 then refuse_rth("laptop not heard yet") end
+    end
+    if rth_value() == RTH_HANDBACK then
+      set_rth(0)
+      say(SEV_NOTICE, NOTHING_TEXT)
     end
     return
   end
@@ -858,6 +927,22 @@ local function update()
     if trail_n >= 1 and not home_said then say_home() end
     if armed and here and now_ms() - last_home_sync_ms >= HOME_SYNC_MS then
       home_sync(here)
+    end
+    local rth = rth_value()
+    if link_ok and rth == 1 and not armed then
+      -- A disarmed boat is the operator's (owner, 2026-12-02): no weak-link return; a
+      -- real loss still arms it (below).
+      refuse_rth("boat disarmed")
+    elseif link_ok and rth == 1 then
+      -- Weak-link return (the laptop's order, its heartbeat still arriving): take over
+      -- now, exactly as for a loss; only the laptop's LGRD_RTH = 3 hands back.
+      takeover(age, RTH_TEXT)
+      rth_takeover = true
+      set_rth(2)
+      return
+    elseif rth == RTH_HANDBACK then
+      set_rth(0)
+      say(SEV_NOTICE, NOTHING_TEXT)
     end
     if link_ok then
       local neutral_s = P_NEUTRAL:get()
@@ -879,13 +964,41 @@ local function update()
 
   -- From here on the guardian is in charge (arming / retrace / stage2 / held).
   update_home_request(false, nil)
-  if link_ok then
-    -- The laptop is back: its mission goes on, nothing for the operator to do.
-    resume(age)
+  local rth = rth_value()
+  if rth == 1 then
+    -- The laptop asks for a return while a link-loss takeover already drives the boat
+    -- home: adopt it, so the laptop's next heartbeat does not hand back.
+    rth_takeover = true
+    set_rth(2)
+    say(SEV_CRITICAL, RTH_TEXT)
+    rth = 2
+  end
+  if link_ok and rth == RTH_HANDBACK then
+    -- The laptop takes control back (Take back control / Turn OFF / E-STOP cancel).
+    resume(age, HANDBACK_TEXT)
+    set_rth(0)
     return
   end
+  if not link_ok then
+    wait_said = false
+  elseif not wait_said then
+    -- The laptop is back: keep driving home until it takes control back (2026-12-02).
+    wait_said = true
+    say(SEV_CRITICAL, "laptop back - press Take back control")
+  end
 
-  if not armed and state ~= "arming" then
+  if armed then
+    op_stop_said = false
+  elseif state ~= "arming" then
+    if link_ok then
+      -- The laptop connected: this disarm is the operator's stop (E-STOP). Never
+      -- undone; wait for the laptop's LGRD_RTH = 3.
+      if not op_stop_said then
+        op_stop_said = true
+        say(SEV_CRITICAL, "stopped by operator - waiting")
+      end
+      return
+    end
     -- Link down: nobody could have disarmed it on purpose.
     start_arming(age)
     return
