@@ -76,7 +76,9 @@ boat" never locate software: name the node, or say "in a real-robot run". The on
 2026-10-14) is the link guardian's Lua script, copied onto the autopilot as autopilot configuration; its
 behaviour (`LGRD_ON`, neutral after 7 s (3 s until 2026-12-02), return along the trail after 15 s,
 hand-back on MCS's Take back control (automatic at the first heartbeat until 2026-12-02); since
-2026-12-02 also MCS's weak-link return through `LGRD_RTH`) is in
+2026-12-02 also MCS's weak-link return through `LGRD_RTH`; since 2026-12-03 an operator's E-STOP
+is never undone by it, even after a link loss, it holds neutral when the laptop is heard without
+its thrust stream, and it sends an alive signal MCS watches) is in
 `link_guardian/README.md` and `docs/DESIGN.md` §1.1.
 
 ## 2. Workspace and build order
@@ -167,7 +169,7 @@ statement about what is built.
 | Belief map | `BlueBoat-Belief/.claude/CLAUDE.md`; `blueboat_belief/docs/MATH.md`, `topics.md`, `OFFLINE_CORE_API.md`, `VALIDATION_REPORT.md` |
 | Replanner | `BlueBoat-Replanner/.claude/CLAUDE.md`, `docs/REPORT.md` |
 | Detector pipeline, dataset mode, offline = live | `BlueBoat-Perception/.claude/CLAUDE.md`; `docs/PREPROCESSING_STUDY.md`, `docs/LIVE_CHECKS.md` |
-| Connection-loss guardian | `link_guardian/README.md` |
+| Connection-loss guardian | `link_guardian/README.md` (safety measures, install, update); full detail `link_guardian/docs.md` |
 | Per-module gates and exact commands | skill `module-gates` |
 | Running and recording a simulated survey from the command line | `tools/sim_record/README.md`, skill `sim-run-recording` |
 | Dated owner orders that opened Control / MCS | skill `git-history` |

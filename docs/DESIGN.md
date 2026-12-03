@@ -134,10 +134,20 @@ Manual Target: the run pauses), closes the motor gate (`disable`) and sends `rth
 route as a loss takeover; refused while disarmed). It drives home until **Take back control**
 (`reclaim` → `LGRD_RTH = 3`), offered once the link is fine for 5 s; MCS then re-opens the gate
 (`enable`, never with an E-STOP latched or in a session without motors); the boat holds, the run
-stays paused. An E-STOP cancels a return (hand-back, motors stay off); Turn OFF is a Take back
+stays paused. An E-STOP cancels a return or a takeover (hand-back, motors stay off); Turn OFF is a Take back
 control. The boat's two delays (`LGRD_NEUTRAL` / `LGRD_TIMEOUT`) are chosen in MCS's "?" window
-(**Apply guardian settings** → `guardian_params`). Design, setup and test ladder:
-`link_guardian/README.md`.
+(**Apply guardian settings** → `guardian_params`). (Owner, 2026-12-03, safety review) **The
+operator wins:** a boat disarmed by the operator while the laptop is connected (E-STOP; MCS also
+sends `rth_estop` → `LGRD_RTH = 4` at every E-STOP) is **never re-armed** by the guardian, not even
+after a link loss (thrusters held at neutral instead); an E-STOP during a link-loss takeover hands
+back too; MCS greys **Arm again** while the guardian holds the boat, and if the laptop puts the
+thrusters back on passthrough under it the script stands down and watches again. **Thrust-stream
+watch:** the laptop's heartbeat arriving without its RC override stream for 2 s (on passthrough)
+→ neutral (`robot_interface` dead, MAVROS alive). **Alive signal:** `NAMED_VALUE_FLOAT` *LGRD* at
+1 Hz, read by `guardian.py` from `/uas1/mavlink_source`; its silence → MCS *SCRIPT STOPPED*.
+ArduPilot's own GCS failsafe is no backstop: on passthrough RTL neither moves nor stops the
+thrusters (ArduPilot `SRV_Channel::output_ch`; with no RC receiver the last override is held
+forever, `RC_Channel::update`). Design, setup and test ladder: `link_guardian/README.md`.
 
 | Module | Produces |
 |---|---|

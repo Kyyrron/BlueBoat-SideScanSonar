@@ -25,7 +25,12 @@ drives everything else from its GUARDIAN box; the subcommands also work from a t
 Weak link (2026-12-02): `watch` also reads the WiFi link as the Base Station's router sees
 it (link_radio.py, settings from MCS in the environment) and publishes it ("link"), and
 obeys MCS's weak-link return orders rth_start / rth_stop (LGRD_RTH 1 / 3; README §2), on a
-thread of their own so they never wait behind another command. The boat's delays chosen on
+thread of their own so they never wait behind another command.
+
+Safety review (2026-12-03): MCS's E-STOP sends rth_estop (LGRD_RTH 4: the script latches
+it, never re-arms that boat, and hands back if it is in charge), and `watch` reports the
+script's alive signal (NAMED_VALUE_FLOAT "LGRD", read from /uas1/mavlink_source) as
+"script" in its status: its silence means the boat is not protected. The boat's delays chosen on
 the laptop (MCS's "?" window, BLUEBOAT_GUARDIAN in the environment, and the command
 guardian_params) are the reference of Check and setup.
 
@@ -45,6 +50,7 @@ import argparse
 import json
 import os
 import queue
+import struct
 import sys
 import threading
 import time
@@ -52,7 +58,14 @@ from collections import deque
 
 import link_radio  # beside this file (the script's own folder is on sys.path)
 import rclpy
-from mavros_msgs.msg import HomePosition, State, StatusText, Waypoint, WaypointList
+from mavros_msgs.msg import (
+    HomePosition,
+    Mavlink,
+    State,
+    StatusText,
+    Waypoint,
+    WaypointList,
+)
 from mavros_msgs.srv import ParamPull, SetMode, WaypointPull, WaypointPush
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import GetParameters, SetParameters
@@ -83,7 +96,7 @@ OPTIONAL_PARAMS = {"FS_GCS_TIMEOUT"}     # absent on older firmware
 SCRIPT_PARAMS = {"LGRD_TIMEOUT", "LGRD_NEUTRAL"}   # exist only once the script runs
 # Verified by `check` only, never written by `setup` (a bitmask the owner may have tuned).
 ARMING_CHECK_WHY = ("0 disables Rover's pre-arm motor check, which is what refuses arming on "
-                    "passthrough and before the thrusters' output range is set (README §6)")
+                    "passthrough and before the thrusters' output range is set (link_guardian/docs.md §6)")
 # Created by the script itself on its first run.
 GUARDIAN_PARAMS = ["LGRD_ENABLE", "LGRD_ON", "LGRD_SYSID", "LGRD_COMPID", "LGRD_DETECT",
                    "LGRD_NEUTRAL", "LGRD_TRAIL_D", "LGRD_SAFE", "LGRD_HOME", "LGRD_RTH"]
@@ -152,9 +165,13 @@ HOME_SOURCES = {"on": "guardian ON", "set": "Set Home"}
 
 # Weak-link return (2026-12-02): LGRD_RTH 1 = take over now (MCS's order after 5 s of a
 # bad signal, the link still up); the script answers 2 (returning) or -1 (refused); 3 =
-# give control back (Take back control, Turn OFF, the cancel after an E-STOP): the script
+# give control back (Take back control, Turn OFF; an E-STOP is RTH_ESTOP below): the script
 # hands back (it no longer does at the first heartbeat) and answers 0.
 RTH_NONE, RTH_REQ, RTH_ACTIVE, RTH_REFUSED, RTH_HANDBACK = 0, 1, 2, -1, 3
+# (2026-12-03, owner: an E-STOP is never undone by the guardian) MCS's E-STOP: the script
+# latches it (never re-arms that boat, even after a link loss), hands back if it is in
+# charge, and answers 0 ("E-STOP - control back" / "E-STOP kept").
+RTH_ESTOP = 4
 RTH_ANSWER_S = 3.0           # wait for the script's line after each write
 RTH_RETRY_S = 1.0            # between two attempts
 RTH_DEADLINE_S = 10.0        # give up an order after this (MCS sends it again)
@@ -162,7 +179,16 @@ HB_FRESH_S = 3.0             # the autopilot counts as heard within this (link_m
 RTH_LINE_PREFIXES = ("LinkGuard: weak link", "LinkGuard: weak-link return",
                      "LinkGuard: return refused", "LinkGuard: guardian OFF - control back",
                      "LinkGuard: stopped by operator", "LinkGuard: control back",
-                     "LinkGuard: laptop back - press")
+                     "LinkGuard: laptop back - press", "LinkGuard: E-STOP",
+                     "LinkGuard: laptop took the thrusters")
+
+# (2026-12-03) The script's alive signal: NAMED_VALUE_FLOAT "LGRD" once a second, value
+# 1000 + state code + 10 (E-STOP latched) + 100 (thrust stream lost: neutral). Read from
+# MAVROS's raw stream (mavros_extras' debug_value plugin is not installed).
+MAVLINK_SOURCE_TOPIC = "/uas1/mavlink_source"
+MSG_NAMED_VALUE_FLOAT = 251
+BEACON_NAME = "LGRD"
+SCRIPT_STATES = {0: "idle", 1: "watch", 2: "arming", 3: "retrace", 4: "stage2", 5: "held"}
 
 # (2026-12-02) The boat's delays, chosen on the laptop (MCS's "?" window): what Check
 # compares with and Apply settings writes. MCS passes them in the environment.
@@ -201,13 +227,23 @@ class Guardian(Node):
         self.create_subscription(HomePosition, "/mavros/home_position/home", self._on_home,
                                  QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT,
                                             history=HistoryPolicy.KEEP_LAST))
-        self.create_subscription(StatusText, "/mavros/statustext/recv", self._on_text, 50)
+        # BEST_EFFORT: MAVROS publishes the boat's messages best-effort; a reliable
+        # subscriber is incompatible and receives nothing (seen 2026-12-01).
+        self.create_subscription(StatusText, "/mavros/statustext/recv", self._on_text,
+                                 QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT,
+                                            history=HistoryPolicy.KEEP_LAST))
         self.create_subscription(String, "/blueboat/run_state", self._on_run_state, 10)
         self.create_subscription(String, "/blueboat/param_mode", self._on_param_mode, 10)
         self.create_subscription(String, COMMAND_TOPIC, self._on_command, 10)
         self.mission = None          # last mavros_msgs/WaypointList seen
         self.mission_t = 0.0         # time.monotonic() it arrived
         self.create_subscription(WaypointList, "/mavros/mission/waypoints", self._on_mission, 10)
+        # (2026-12-03) The script's alive signal, from the raw MAVLink stream.
+        self.beacon_t = None         # time.monotonic() of the last "LGRD" value
+        self.beacon_v = None
+        self.create_subscription(Mavlink, MAVLINK_SOURCE_TOPIC, self._on_mavlink,
+                                 QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT,
+                                            history=HistoryPolicy.KEEP_LAST))
 
         self.pull_cli = self.create_client(ParamPull, "/mavros/param/pull")
         self.get_cli = self.create_client(GetParameters, "/mavros/param/get_parameters")
@@ -264,6 +300,26 @@ class Guardian(Node):
     def _on_mission(self, msg):
         self.mission = msg
         self.mission_t = time.monotonic()
+
+    def _on_mavlink(self, msg):
+        # Every message from the autopilot passes here: return at once for all but one.
+        if msg.msgid != MSG_NAMED_VALUE_FLOAT or msg.compid != 1:
+            return
+        nv = parse_named_float(msg.payload64, msg.len)
+        if nv is not None and nv[0] == BEACON_NAME:
+            self.beacon_v = nv[1]
+            self.beacon_t = time.monotonic()
+
+    def script_report(self):
+        """The script's alive signal: {seen, alive_age, state, estop_kept,
+        stream_neutral} (``seen`` False: none since this companion started - an older
+        script, or the script not running)."""
+        if self.beacon_t is None:
+            return {"seen": False, "alive_age": None, "state": None,
+                    "estop_kept": False, "stream_neutral": False}
+        rep = decode_beacon(self.beacon_v)
+        rep.update(seen=True, alive_age=round(time.monotonic() - self.beacon_t, 2))
+        return rep
 
     def _on_run_state(self, msg):
         try:
@@ -391,6 +447,28 @@ class Guardian(Node):
 
 def _fmt(v):
     return "MISSING" if v is None else (f"{v:g}" if isinstance(v, float) else str(v))
+
+
+def parse_named_float(payload64, length):
+    """(name, value) of a NAMED_VALUE_FLOAT carried in a mavros_msgs/Mavlink, or None.
+    The payload is uint64 words, little-endian; MAVLink 2 trims trailing zero bytes
+    (the same unpacking as BlueBoat-Control's replay_attitude.mavlink_payload, copied:
+    no module imports another's code)."""
+    try:
+        raw = b"".join(struct.pack("<Q", int(w) & 0xFFFFFFFFFFFFFFFF) for w in payload64)
+        raw = raw[:int(length)].ljust(18, b"\0")
+        _t, value, name = struct.unpack("<If10s", raw[:18])
+    except (struct.error, TypeError, ValueError):
+        return None
+    return name.split(b"\0", 1)[0].decode("ascii", "replace"), float(value)
+
+
+def decode_beacon(value):
+    """The script's alive value -> {state, estop_kept, stream_neutral}."""
+    v = round(float(value)) - 1000
+    return {"state": SCRIPT_STATES.get(v % 10, str(v % 10)),
+            "estop_kept": (v // 10) % 10 == 1,
+            "stream_neutral": (v // 100) % 10 == 1}
 
 
 # ======================================================================
@@ -749,11 +827,13 @@ def _strip(text):
 
 
 def op_rth(port, on, wait_text, still_wanted=lambda: True, hb_ok=lambda: True,
-           deadline_s=RTH_DEADLINE_S, retry_s=RTH_RETRY_S):
+           deadline_s=RTH_DEADLINE_S, retry_s=RTH_RETRY_S, off_value=RTH_HANDBACK):
     """The weak-link return (2026-12-02). ``on``: ask the script to take over now
     (LGRD_RTH = 1; it answers "weak link - returning (laptop)" and 2, or "return
-    refused: ..." and -1). Off: give control back (LGRD_RTH = 3; the script answers
-    "control back - laptop order", or "... nothing to hand back", and 0).
+    refused: ..." and -1). Off: give control back (``off_value`` LGRD_RTH = 3; the
+    script answers "control back - laptop order", or "... nothing to hand back", and
+    0), or (2026-12-03) the E-STOP, ``off_value`` 4: latched, handed back if in charge
+    ("E-STOP - control back" / "E-STOP kept", and 0).
 
     Retried every ``retry_s`` until ``deadline_s`` (a write may be lost on a weak link;
     a repeated 1 makes the script repeat its line). ``still_wanted()`` False stops at
@@ -780,9 +860,9 @@ def op_rth(port, on, wait_text, still_wanted=lambda: True, hb_ok=lambda: True,
                     return False, _strip(answer)
                 last = "the script did not answer"
             else:
-                port.set_param("LGRD_RTH", RTH_HANDBACK)
+                port.set_param("LGRD_RTH", off_value)
                 answer = wait_text(RTH_ANSWER_S)
-                if answer is not None and "control back" in answer:
+                if answer is not None and ("control back" in answer or "E-STOP" in answer):
                     return True, _strip(answer)
                 got = port.get_params(["LGRD_RTH"])["LGRD_RTH"]
                 if got is not None and int(got) == RTH_NONE:      # its line was lost
@@ -870,6 +950,9 @@ class Watch:
         # the worker for over a minute.
         self.want_rth = False
         self.rth_seq = None
+        # What "off" writes: RTH_HANDBACK (Take back control, Turn OFF, rth_stop) or
+        # RTH_ESTOP (rth_estop, 2026-12-03).
+        self.rth_off = RTH_HANDBACK
         self.rth = {"state": "idle", "detail": "", "seq": None}
         self.rth_text = queue.Queue()      # the script's weak-link lines
         self.rth_wake = threading.Event()
@@ -880,13 +963,19 @@ class Watch:
 
     # -- inputs from the executor thread --
     def _on_command(self, cmd):
-        if cmd.get("cmd") in ("rth_start", "rth_stop"):
+        if cmd.get("cmd") in ("rth_start", "rth_stop", "rth_estop"):
             # The latest order wins at once (a stop aborts a start still retrying).
             self.want_rth = cmd["cmd"] == "rth_start"
+            self.rth_off = self._estop_value() if cmd["cmd"] == "rth_estop" else RTH_HANDBACK
             self.rth_seq = cmd.get("seq")
             self.rth_wake.set()
             return
         self.jobs.put(cmd)
+
+    def _estop_value(self):
+        """LGRD_RTH for MCS's E-STOP: 4 on a script that sends its alive signal (the
+        2026-12-03 one), else the hand-back 3 (an older script knows no 4)."""
+        return RTH_ESTOP if self.node.beacon_t is not None else RTH_HANDBACK
 
     def _on_text(self, text):
         self.log.warning(f"[boat] {text}")
@@ -922,7 +1011,8 @@ class Watch:
         while no order is being executed: a reboot, an operator stop)."""
         if "weak link - returning" in text and self.want_rth:
             self.rth.update(state="returning", detail=_strip(text))
-        elif ("return over" in text or "control back" in text) and not self.want_rth:
+        elif ("return over" in text or "control back" in text or "E-STOP" in text
+              or "laptop took the thrusters" in text) and not self.want_rth:
             self.rth.update(state="idle", detail=_strip(text))
         elif "stopped by operator" in text or "laptop back - press" in text:
             self.rth.update(detail=_strip(text))
@@ -939,7 +1029,7 @@ class Watch:
         while True:
             self.rth_wake.wait(timeout=1.0)
             self.rth_wake.clear()
-            want, seq = self.want_rth, self.rth_seq
+            want, seq, off = self.want_rth, self.rth_seq, self.rth_off
             if (want, seq) == done and not (want and self.rth["state"] == "starting"):
                 continue
             self.rth.update(state="starting" if want else "stopping", detail="", seq=seq)
@@ -949,7 +1039,7 @@ class Watch:
                 ok, detail = op_rth(
                     port, want, self._wait_rth_text,
                     still_wanted=lambda w=want, q=seq: (self.want_rth, self.rth_seq) == (w, q),
-                    hb_ok=self.node.hb_fresh)
+                    hb_ok=self.node.hb_fresh, off_value=off)
             except Exception as e:  # noqa: BLE001 - any failure is reported to the station
                 ok, detail = False, str(e)
             if detail == "superseded":
@@ -960,8 +1050,13 @@ class Watch:
             else:
                 state = "idle" if ok else "failed"
             self.rth.update(state=state, detail=detail, seq=seq)
-            (self.log.info if ok else self.log.error)(
-                f"weak-link return {'start' if want else 'stop'}: {detail}")
+            # One call site per severity: rclpy refuses a severity change at the
+            # same line (ValueError), which would kill this worker (2026-12-01).
+            line = f"weak-link return {'start' if want else 'stop'}: {detail}"
+            if ok:
+                self.log.info(line)
+            else:
+                self.log.error(line)
             done = (want, seq)
 
     def _rth_active(self):
@@ -976,6 +1071,7 @@ class Watch:
             return True
         seq = f"{why}-{time.monotonic():.3f}"
         self.want_rth = False
+        self.rth_off = RTH_HANDBACK
         self.rth_seq = seq
         self.rth_wake.set()
         end = time.monotonic() + timeout
@@ -1034,7 +1130,12 @@ class Watch:
             else:
                 self.ack = {"seq": job.get("seq"), "cmd": name, "ok": ok, "detail": detail,
                             "t": time.time()}
-                (self.log.info if ok else self.log.error)(f"{name}: {detail}")
+                # One call site per severity: rclpy refuses a severity change at the
+                # same line (ValueError), which killed this worker (2026-12-01).
+                if ok:
+                    self.log.info(f"{name}: {detail}")
+                else:
+                    self.log.error(f"{name}: {detail}")
             self.busy = None
             self.running_job = None
 
@@ -1165,7 +1266,8 @@ class Watch:
             self.next_ensure = 0.0
         if not st.connected and self.was_connected:
             log.error("LINK TO THE BOAT LOST. If the guardian is ON, the boat retraces its "
-                      "path after LGRD_TIMEOUT s on its own, and resumes when the link is back.")
+                      "path after LGRD_TIMEOUT s on its own (never after an E-STOP), until "
+                      "Take back control once the link is back.")
         self.was_connected = st.connected
 
         # Keep the flag set (cheap, idempotent; also covers an autopilot reboot).
@@ -1179,8 +1281,8 @@ class Watch:
         if st.armed and not self.was_armed:
             self.pending_home_req = now + 2.0
         if not st.armed and self.was_armed:
-            log.warning("Autopilot disarmed (E-STOP?). The guardian stays ON and arms the "
-                     "boat itself if the link is lost.")
+            log.warning("Autopilot disarmed (E-STOP?). The guardian stays ON but never "
+                        "re-arms a boat the operator disarmed (Arm again re-arms it).")
         self.was_armed = st.armed
 
         if self.pending_home_req and now >= self.pending_home_req and st.connected:
@@ -1228,6 +1330,8 @@ class Watch:
             # return (raw values; MCS classifies and decides).
             "link": self.link_report(),
             "rth": dict(self.rth, want=self.want_rth),
+            # 2026-12-03: the script's alive signal (its silence: the boat NOT protected).
+            "script": n.script_report(),
         })
         n.status_pub.publish(msg)
 

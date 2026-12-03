@@ -66,12 +66,19 @@ Control and MCS: skill `git-history`). Created 2026-11-18 (session 11) from the 
   route; during a run of it a link-guardian takeover follows that route (from the point closest to the boat to its
   end, LOITER) instead of the trail. MCS additions (designer, run session, GUARDIAN box, map), `guardian.py`
   (mission upload) and `link_guardian.lua` (`LGRD_SAFE`, route logic); offline tests `link_guardian/test/`. Not yet
-  tried on the boat (`link_guardian/README.md` §7 step 5).
+  tried on the boat (`link_guardian/docs.md` §7 step 5).
 - **2026-11-26.** Owner order: the **Guardian Home**. The point a link-loss retrace ends at (the trail's first
   point) is drawn on the MCS map (*Guardian Home*); **Set Home** in the GUARDIAN box moves it to the boat's position
   (the trail restarts there; `LGRD_HOME`); only Set Home moves it (no more HOME move at run start / end). A path's
   safety way back is drawn whenever the path is shown, on its own map layer (ON by default). Offline tests pass
-  (`link_guardian/test/`, MCS smoke); not yet tried on the boat (`link_guardian/README.md` §7 step 6).
+  (`link_guardian/test/`, MCS smoke); not yet tried on the boat (`link_guardian/docs.md` §7 step 6).
+- **2026-12-01.** First upload of that script to the boat: ArduPilot refused it (*too many local variables (limit
+  is 100) in main function*; standard Lua, and so the offline harness, allows 200), so no `LGRD_*` parameter
+  existed and MCS said *NOT INSTALLED*. Constants and the Guardian Home state moved into tables (89 locals); the
+  harness now checks the limit. `guardian.py` also had two older bugs found the same day: its
+  `/mavros/statustext/recv` subscription was RELIABLE against MAVROS's best-effort publisher (it received no boat
+  message, so Set Home and the safety way back could never be confirmed), and a command answer logged at a
+  different severity from the same line crashed its worker thread (rclpy `ValueError`).
 - **2026-12-02.** Owner order: the **weak-link monitor and return**. The guardian companion reads the boat's WiFi
   signal from the Base Station router (`link_guardian/laptop/link_radio.py`, from the owner's `link_monitor.py`);
   MCS shows it (SIGNAL STRENGTH box: bar, *-68 dBm · 64 % · FAIR*), warns at WEAK (banner + sound), paints where
@@ -79,7 +86,7 @@ Control and MCS: skill `git-history`). Created 2026-11-18 (session 11) from the 
   stops the motors and has the guardian drive it home while the link still carries the order (`LGRD_RTH`); 5 s
   FAIR or better hands back, the boat holding, the run paused. The guardian's neutral delay goes from 3 s to 7 s.
   BlueBoat-Control unchanged. Offline tests pass (Lua harness, `test_guardian_safety.py`, MCS `link ok`); the
-  dBm thresholds are the POC's rule of thumb; not yet tried on the boat (`link_guardian/README.md` §7 steps 7–9).
+  dBm thresholds are the POC's rule of thumb; not yet tried on the boat (`link_guardian/docs.md` §7 steps 7–9).
   Same day: neutral 7 s; a refused return gives control back at once; the SIGNAL STRENGTH box's **?** window
   sums up every behaviour of the boat and edits the laptop-side thresholds and timers.
   Same day, third order: **control comes back only on Take back control** (one press, the boat holds where it
@@ -88,3 +95,20 @@ Control and MCS: skill `git-history`). Created 2026-11-18 (session 11) from the 
   No weak-link return while the boat is disarmed (the script refuses too). Turn OFF gives the boat back like
   Take back control. The **?** window's **Apply guardian settings** writes the boat's neutral / takeover delays
   (with confirmation and the autopilot's answer); the laptop keeps them as the reference of Check / Apply settings.
+- **2026-12-03.** The 2026-12-01 fixes were made on a second computer while the 2026-12-02 orders were made on
+  another, and the 2026-12-02 script had 125 main-chunk locals again (ArduPilot would refuse it). Merged: the
+  2026-12-02 script with its constants, Guardian Home state, weak-link texts and return state in tables (94
+  locals, same behaviour: every other line identical); `guardian.py`'s statustext subscription BEST_EFFORT (the
+  weak-link return waits for the script's lines on it) and its two same-line severity switches split. Lua harness
+  updated to the 2026-12-02 hand-back (Take back control) plus a weak-link return scenario: all scenarios pass.
+- **2026-12-03.** Safety review of the link guardian (script, `guardian.py`, MCS), checked against the ArduPilot
+  Rover 4.5 source: with no RC receiver the last override is held forever (`RC_Channel::update`), and on
+  passthrough the thrusters ignore mode and arming (`SRV_Channel::output_ch`), so ArduPilot's GCS failsafe is no
+  backstop. Reproduced in the Lua harness and fixed (owner orders: "if E-STOP, never re-armed by the guardian
+  should win"; MCS may be changed): an E-STOP during a link-loss takeover followed by Arm again left the script
+  "in charge" with the laptop on passthrough, so the next loss had no neutral and no takeover (the script now
+  stands down; MCS greys Arm again under the guardian and sends `rth_estop`, `LGRD_RTH = 4`, at every E-STOP);
+  an E-STOP was re-armed on a link loss (now latched); a dead `robot_interface` with MAVROS alive kept the last
+  thrust (thrust-stream watch); a stopped script went unnoticed (alive signal, MCS *SCRIPT STOPPED*); the
+  hand-back wrote no neutral first. Docs: `LGRD_ON = 0`, not `LGRD_RTH = 3`, gives the boat back from
+  QGroundControl when the laptop is dead. Offline only (`docs/OPEN_ITEMS.md` SR-1).
