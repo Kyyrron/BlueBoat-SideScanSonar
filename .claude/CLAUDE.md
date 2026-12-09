@@ -47,7 +47,7 @@ sonar module (seabed images + metadata) → Perception → Belief → Replanner 
 
 | Module | Role (detail: `docs/DESIGN.md` §1, state: `docs/PROJECT_STATE.md`) |
 |---|---|
-| BlueBoat-Control | Motion, pose, thrust, trajectories, run bags and replay, live path update `/blueboat/update_path`; owns `blueboat_interfaces`; the USBL pinger pipeline (`pinger_estimator`, pinger modes off/follow/log, rewritten 2026-11-24 by owner order). Frozen at `v1.0`, additions only outside that order |
+| BlueBoat-Control | Motion, pose, thrust, trajectories, run bags and replay, live path update `/blueboat/update_path`; owns `blueboat_interfaces`; the USBL pinger pipeline (`pinger_estimator`, pinger modes off/follow/log, rewritten 2026-11-24 by owner order); keep-location is a port of ArduPilot Rover's LOITER (`loiter.py`, 2026-12-06). Changed only on an owner order, which replaces (no legacy switch) |
 | BlueBoat-MCS | Mission launch and supervision, Pattern Designer, safe shutdown; pinger modes, filter settings and the filtered / legacy pinger layers (2026-11-24, owner order); the designer's "Return to start" / "Repeat forever" split. Frozen at `v1.0`, additions only outside that order |
 | BlueBoat-SSS | `blueboat_sss` (sonar driver, processor, `.svlog`) and `blueboat_gcs` (mosaic, overlays, recording, seabed images) |
 | BlueBoat-SSS-Sim | Gazebo worlds, the drop-in simulated sonar (ray-cast `raycast_harbour_fast` = production sensor; the geometric renderer is legacy), sea state. **Frozen 2026-11-18** |
@@ -78,7 +78,9 @@ behaviour (`LGRD_ON`, neutral after 7 s (3 s until 2026-12-02), return along the
 hand-back on MCS's Take back control (automatic at the first heartbeat until 2026-12-02); since
 2026-12-02 also MCS's weak-link return through `LGRD_RTH`; since 2026-12-03 an operator's E-STOP
 is never undone by it, even after a link loss, it holds neutral when the laptop is heard without
-its thrust stream, and it sends an alive signal MCS watches) is in
+its thrust stream, and it sends an alive signal MCS watches; since 2026-12-06 it stays at the
+end of a safety way back, which then becomes its Home, and any operator command or a new
+session's connection gives the boat back) is in
 `link_guardian/README.md` and `docs/DESIGN.md` §1.1.
 
 ## 2. Workspace and build order
@@ -102,9 +104,11 @@ pushing themselves, everywhere in this tree. Sessions never create tags either.
 
 The eight module directories are git **submodules**; root `git status` shows a submodule as modified
 without naming files, so inspect inside it. **Frozen modules:** `BlueBoat-Control` and `BlueBoat-MCS` (tag
-`v1.0`, 2026-09-14) are not edited without an explicit user order and are then changed **by additions only**
-(owner, 2026-10-20): nothing proven is renamed, retyped or changed in behaviour unless it is shown identical
-(`BlueBoat-Control/test/mc_harness.py --compare HEAD`, MCS's smoke test, the interface baseline). The dated
+`v1.0`, 2026-09-14) are not edited without an explicit user order. `BlueBoat-MCS` is then changed **by
+additions only** (owner, 2026-10-20): nothing proven is renamed, retyped or changed in behaviour unless it is
+shown identical (MCS's smoke test). **`BlueBoat-Control`: an ordered change replaces** (owner, 2026-12-06):
+the old behaviour, its parameters and docs go, with no legacy switch; `mc_harness.py --compare HEAD` and the
+interface baseline still show exactly what changed. The dated
 orders are in skill `git-history`. **`BlueBoat-SSS-Sim` is frozen in code since 2026-11-18** (§0).
 
 ## 4. Cross-module interface contract
@@ -176,9 +180,10 @@ statement about what is built.
 | MAVROS boundary table, other served interfaces | skill `interface-inventory` |
 | Cross-module file formats | skill `file-interfaces` |
 
-**Detail that loads by itself.** The superproject and every module with `.claude/` topic files (all but Belief)
-have `.claude/rules/*.md`: path-scoped rules (globs relative to that repository) that import the topic files when
-Claude reads or edits a matching file, whether the session started here or inside the module.
+**Detail on demand.** The superproject and every module with `.claude/` topic files (all but Belief)
+have `.claude/rules/*.md`: path-scoped rules (globs relative to that repository) that, when Claude reads or edits a
+matching file, name the topic file to Read, whether the session started here or inside the module. They do not
+`@`-import it: an import in a path-scoped rule loaded the file into every session (2026-12-06).
 
 **CLAUDE.md map: read the relevant one before touching a directory.** A nested `CLAUDE.md` loads by itself
 only when Claude reads, writes or edits a file in its directory (a Bash `cat`/`head` of one file counts; Grep

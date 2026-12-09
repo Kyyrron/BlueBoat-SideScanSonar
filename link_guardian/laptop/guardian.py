@@ -158,10 +158,11 @@ SAFE_MATCH_DEG = 1e-6              # read-back tolerance (the autopilot stores 1
 SAFE_READY_TIMEOUT_S = 10.0        # wait for the script's "way back ... ready"
 
 # Guardian Home (2026-11-26): LGRD_HOME 1 = Set Home, 3 = report; the script answers 0 / -1
-# and announces "LinkGuard: home <lat 1e-7> <lon 1e-7> on|set".
+# and announces "LinkGuard: home <lat 1e-7> <lon 1e-7> on|set|wayback" ("wayback",
+# 2026-12-06: the end of a safety way back the guardian drove, from then on its Home).
 HOME_SET, HOME_REPORT, HOME_REFUSED = 1, 3, -1
 HOME_TIMEOUT_S = 5.0
-HOME_SOURCES = {"on": "guardian ON", "set": "Set Home"}
+HOME_SOURCES = {"on": "guardian ON", "set": "Set Home", "wayback": "safety way back end"}
 
 # Weak-link return (2026-12-02): LGRD_RTH 1 = take over now (MCS's order after 5 s of a
 # bad signal, the link still up); the script answers 2 (returning) or -1 (refused); 3 =
@@ -759,7 +760,7 @@ def op_safety_clear(node):
 
 
 def parse_home(text):
-    """'LinkGuard: home <lat7> <lon7> on|set' -> {lat, lon, source}, else None."""
+    """'LinkGuard: home <lat7> <lon7> on|set|wayback' -> {lat, lon, source}, else None."""
     parts = text.split()
     if len(parts) != 5 or parts[0] != "LinkGuard:" or parts[1] != "home":
         return None
@@ -940,6 +941,9 @@ class Watch:
         self.last_mode = None
         self.next_ensure = 0.0
         self.pending_home_req = None
+        # (2026-12-06) A way back left loaded on the autopilot by an earlier session (Turn
+        # Off Connection with Keep ON keeps it, owner) is cleared once by this companion.
+        self.leftover_checked = False
         # Safety way back of the current run: what MCS asked for, and where it stands.
         self.want_safety = None        # {"points": [...], "run": name} or None
         self.safety = {"state": "none", "n": 0, "run": None, "detail": ""}
@@ -1215,6 +1219,12 @@ class Watch:
             if self.guardian_on != self.want_on:
                 self.log.info(f"guardian {'ON' if self.want_on else 'OFF'} ({detail})")
             self.guardian_on = self.want_on
+        # (2026-12-06) A previous session's way back (Keep ON): cleared once, when the
+        # guardian no longer drives the boat (its route is the script's own copy anyway).
+        if ok and not self.leftover_checked:
+            _ok, ldetail = self._clear_leftover_safety()
+            if ldetail:
+                self.log.info(f"safety way back: {ldetail}")
         # The way back after an autopilot restart (the script reset LGRD_SAFE to 0).
         if ok and self.want_safety is not None and self.safety["state"] == "loading":
             _ok, sdetail = self._safety_load()
@@ -1226,6 +1236,28 @@ class Watch:
             self.next_home_report = time.monotonic() + 30.0
             self.node.set_param("LGRD_HOME", HOME_REPORT)
         return ok, detail
+
+    def _clear_leftover_safety(self):
+        """(2026-12-06) Turn Off Connection with Keep ON leaves the run's way back loaded
+        (owner: the boat must stay at its end). The next session's companion clears it,
+        once, before this session's first run, so a later loss never follows a way back
+        the map does not show; the Guardian Home is already at its end if the boat got
+        there. Returns (done, detail); detail "" when there was nothing to clear."""
+        st = self.node.state
+        if self.want_safety is not None:
+            self.leftover_checked = True       # this session loaded its own
+            return True, ""
+        if st is not None and st.armed and st.mode in AUTONOMOUS_MODES:
+            return False, ""                   # the guardian drives: later
+        self.leftover_checked = True
+        if not _script_has_safe(self.node):
+            return True, ""
+        cur = self.node.get_params(["LGRD_SAFE"]).get("LGRD_SAFE")
+        if cur is None or int(cur) == 0:
+            return True, ""
+        self.node.set_param("LGRD_SAFE", 0)
+        return True, ("a previous session's way back was still loaded (Keep ON): cleared; "
+                      "a link loss retraces the trail to the Guardian Home")
 
     # -- main loop --
     def run(self):

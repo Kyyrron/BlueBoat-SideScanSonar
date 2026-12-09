@@ -45,6 +45,13 @@ What it does
          c'. SAFETY WAY BACK instead of (c), during a run of a GPS-anchored pattern that
             has one (LGRD_SAFE = 2, see below): join the way back at the point closest to
             the boat, follow its points in order to the last one, LOITER there.
+            (2026-12-06, owner: "stay at the end of the Safety Path") ArduPilot's HOME is
+            put on the way back's last point for the takeover, so any RTL fallback (ours,
+            or ArduPilot's own failsafe) ends there too, and on arrival that point becomes
+            the Guardian Home ("home <lat> <lng> wayback"): a later takeover holds there.
+            Every new GUIDED target first switches the mode back to GUIDED if something
+            changed it (Rover refuses a target outside GUIDED; that refusal used to fall
+            back to an RTL to the old Guardian Home mid-way, field test 2026-12-04).
     6. When the link comes back the guardian KEEPS DRIVING HOME (since 2026-12-02; until
        then it handed back at the first laptop heartbeat). It says "laptop back - press
        Take back control" and hands back only on the laptop's order, LGRD_RTH = 3
@@ -103,8 +110,10 @@ presses Set Home in the station: the laptop sets LGRD_HOME = 1, the script drops
 records the boat's position as its new first point and answers "home <lat> <lng> set"
 (1e-7 deg). The laptop shows that point on its map. LGRD_HOME = 3 asks for the line again.
 While the guardian is ON, ArduPilot's own HOME (the RTL fallback's destination) is kept on
-the Guardian Home: re-set every 5 s while armed, and once more at a takeover. Nothing else
-moves it (the laptop no longer moves HOME at run start / end).
+the Guardian Home: re-set every 5 s while armed, and once more at a takeover (on the safety
+way back's last point for a takeover that follows one). Besides Set Home, only the end of
+a safety way back moves the Guardian Home (2026-12-06, source "wayback"); the laptop no
+longer moves HOME at run start / end.
 The last point of a route (the Guardian Home, or the end of a safety way back) counts as
 reached within WP_RADIUS + 0.5 m (at most LGRD_RADIUS), so the boat drives up to it
 before holding there.
@@ -487,13 +496,14 @@ local function say_home()
   GH.said = true
 end
 
--- ArduPilot's HOME (the RTL fallback's destination) onto the Guardian Home. Never fatal:
--- an older firmware without the binding keeps its own HOME.
-local function home_sync(here)
-  if trail_n < 1 or not here then return end
+-- ArduPilot's HOME (the RTL fallback's destination) onto the Guardian Home, or onto `pt`
+-- (2026-12-06: a safety way back's last point during its takeover). Never fatal: an
+-- older firmware without the binding keeps its own HOME.
+local function home_sync(here, pt)
+  if not here or (pt == nil and trail_n < 1) then return end
   GH.last_sync_ms = now_ms()
   pcall(function()
-    local pt = trail_point(1, here)
+    pt = pt or trail_point(1, here)
     local h = ahrs:get_home()
     if h == nil or h:get_distance(pt) > 1.0 then
       ahrs:set_home(pt)
@@ -501,14 +511,36 @@ local function home_sync(here)
   end)
 end
 
--- Set Home: the trail restarts at the boat's position, which becomes the Guardian Home.
-local function set_home(here)
+-- Set Home: the trail restarts at `here` (the boat's position), which becomes the Guardian
+-- Home. `src` "wayback" (2026-12-06): the end of a safety way back (OP.wayback_home).
+local function set_home(here, src)
   trail_clear()
   trail_n = 1
   trail_lat[1], trail_lng[1] = here:lat(), here:lng()
-  GH.src = "set"
+  GH.src = src or "set"
   home_sync(here)
   say_home()
+end
+
+-- (Owner, 2026-12-06: "we want the boat to stay at the end of the Safety Path when
+-- defined.") A takeover that drove a safety way back ends at its last point: that point
+-- becomes the Guardian Home, so any later takeover (the trail after STOP RUN, a second
+-- loss, a new session) comes back to it and holds there - never to the old Guardian Home.
+-- `r`: the route that was driven (its last point is the way back's).
+function OP.wayback_home(r)
+  if r == nil or r.trail then return end
+  set_home(make_loc(r.lat[r.last], r.lng[r.last], ahrs:get_location()), "wayback")
+end
+
+-- GUIDED towards `loc`, switching the mode back to GUIDED first if something moved it
+-- (ArduPilot's own GCS failsafe RTL, a connecting session's MANUAL): Rover refuses a
+-- target outside GUIDED, and that refusal used to send the boat to the Guardian Home by
+-- RTL in the middle of a safety way back (field test 2026-12-04).
+function OP.guided_to(loc)
+  if vehicle:get_mode() ~= K.MODE_GUIDED and not vehicle:set_mode(K.MODE_GUIDED) then
+    return false
+  end
+  return vehicle:set_target_location(loc)
 end
 
 -- The laptop's LGRD_HOME request (1 = Set Home, 3 = report). Only while watching: the
@@ -671,6 +703,9 @@ local function set_state(s, age)
 end
 
 local function start_rtl(age)
+  -- (2026-12-06) Falling back from a safety way back: HOME is already on its last point
+  -- (go), and that point becomes the Guardian Home now - the RTL ends there.
+  OP.wayback_home(route)
   route = nil
   -- Mode first, then thrusters: the autopilot must already be steering when the
   -- outputs are handed over.
@@ -752,7 +787,10 @@ end
 
 -- Armed: start the return proper (the safety way back if one is loaded).
 local function go(age)
-  home_sync(ahrs:get_location())   -- the RTL fallback goes to the Guardian Home too
+  -- The RTL fallback (ours, or ArduPilot's own failsafe) goes where the route ends: the
+  -- Guardian Home, or (2026-12-06) the safety way back's last point.
+  local here = ahrs:get_location()
+  home_sync(here, (safe and here) and make_loc(safe.lat[safe.n], safe.lng[safe.n], here) or nil)
   if safe then
     start_safe(age)
   else
@@ -958,8 +996,7 @@ local function reassert(age)
   if t - last_reassert_ms < 2000 then return end
   last_reassert_ms = t
   if state == "retrace" then
-    if not (vehicle:set_mode(K.MODE_GUIDED)
-            and vehicle:set_target_location(route_point(retrace_i, ahrs:get_location()))) then
+    if not OP.guided_to(route_point(retrace_i, ahrs:get_location())) then
       start_rtl(age)
     end
   elseif state == "arming" then
@@ -999,10 +1036,13 @@ local function update_retrace()
     set_state("held")
     say(K.SEV_CRITICAL, route.trail and "back at path start - holding"
                                    or "end of way back - holding")
+    -- (2026-12-06) The end of a safety way back is the Guardian Home from now on.
+    OP.wayback_home(route)
     return
   end
   retrace_i = skip_near(retrace_i + route.step, here)
-  if not vehicle:set_target_location(route_point(retrace_i, here)) then
+  -- (2026-12-06) GUIDED again first if something changed the mode (OP.guided_to).
+  if not OP.guided_to(route_point(retrace_i, here)) then
     say(K.SEV_WARNING, "GUIDED target refused - RTL")
     start_rtl()
     return

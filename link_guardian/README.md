@@ -24,6 +24,12 @@ Station off.
 | 11 | Laptop software crash | In a terminal: `pkill -f robot_interface.py` | Both outputs go to 1500 within 2 s. Restart the session after |
 | 12 | Script stopped | Set `SCR_ENABLE = 0`, restart the autopilot | GUARDIAN box turns red: **SCRIPT STOPPED**. Set it back to 1 and restart |
 | 13 | On the water | Props on, drive slowly away from the Base Station until the signal is BAD | The boat comes back by itself. **Note the dBm where the link really drops** (it sets the warning levels) |
+| 14 | Way back, then stay (2026-12-06) | Run a pattern with a drawn way back, cut 25 s, wait until it holds | It holds at the **way back's last point**, never goes on to the old Guardian Home. The green Guardian Home point moves there (HOME row: *safety way back end*) |
+| 15 | End Connection, Keep ON, with a way back | During that run: **Turn Off Connection** → **Keep ON** | 15 s later the boat follows the way back and holds at its end |
+| 16 | New session during a takeover | After 14 or 15, start a new session while the boat is driving or holding | Banner *CONNECTED — the guardian handed the boat back*: the boat holds where it is, motors on, arrows and Manual Target work at once. No E-STOP needed |
+| 17 | Any command takes back | Cut 20 s (takeover), switch back on, then just press an **arrow key** (or click a Manual Target) | Green *CONNECTED* banner at once; the boat obeys the arrows within a few seconds (*control back - laptop order*) |
+| 18 | Link back = green at once | Any cut, switch back on | SIGNAL STRENGTH **Link** row *CONNECTED — stable* and the red banner gone as soon as the heartbeat is back; a WEAK signal is amber *still controllable* |
+| 19 | Arm again during a run (2026-12-06) | During a run: **E-STOP**, **Release E-STOP**, **Arm again** | The boat holds where it is (Manual Target), a few seconds out of override, then armed (GUARDIAN *ON — armed*); **Continue Original Mission** resumes the run; the run's CSV goes on |
 
 Anything different from *Expect*: write down the time and the GUARDIAN box messages, and keep
 the session's log.
@@ -39,8 +45,10 @@ It is **ON by default in every real-robot session**, shown in the **GUARDIAN** b
 Every detail (all settings, tests, troubleshooting): **[docs.md](docs.md)**.
 
 **Status:** the return after a link loss has been tested on the real boat. The weak-link return,
-Take back control and the 7 s neutral delay (2026-12-02), and the safety fixes of 2026-12-03 (E-STOP
-kept, thrust-stream watch, alive signal) have only passed offline tests so far.
+Take back control and the 7 s neutral delay (2026-12-02), the safety fixes of 2026-12-03 (E-STOP
+kept, thrust-stream watch, alive signal) and the field-test fixes of 2026-12-06 (way back end kept,
+any command takes back, a new session gets the boat at once, "connected" said at once) have only
+passed offline tests so far.
 
 ## 1. The idea
 
@@ -68,7 +76,7 @@ the **SIGNAL STRENGTH** box (top-left of the map).
 | Signal | What happens |
 |---|---|
 | GOOD / FAIR (better than −75 dBm) | Nothing. |
-| **WEAK** (−75 to −82 dBm) | A red banner and a sound; the map paints where the link was weak. |
+| **WEAK** (−75 to −82 dBm) | An amber banner (*still connected and controllable*) and a sound; the map paints where the link was weak. |
 | **BAD** (below −82 dBm) **for 5 s** | **The boat comes home now**, while the link still works: MCS pauses the run, stops the motors, and the guardian drives the boat home exactly as after a loss. |
 | Boat gone from the router, or no heartbeat | Warning only. The loss timers above do the rest. |
 
@@ -79,7 +87,9 @@ SIGNAL STRENGTH box's **?** window.
 
 - **During a run with a safety way back** (a return route drawn on a GPS-anchored pattern in the
   Pattern Designer): straight to the closest point of that route, along it, and it holds at its
-  last point.
+  last point. **It stays there** (2026-12-06): that point becomes the Guardian Home, so a later
+  loss brings the boat back to it too. **Turn Off Connection → Keep ON** keeps the way back on
+  the boat for the takeover that follows (the next session clears it).
 - **Otherwise:** back along the path it actually drove (a point every 2 m), to the **Guardian
   Home**, and holds there. The Guardian Home is where the guardian came ON, or wherever you pressed
   **Set Home**. It is the green point on the MCS map.
@@ -87,14 +97,22 @@ SIGNAL STRENGTH box's **?** window.
 
 ### Getting control back
 
-The guardian **never gives the boat back by itself**, even when the link is perfect again. Once the
-link has been fine for 5 s, MCS tells you (green banner, a sound). Then:
+The guardian **never gives the boat back by itself**, even when the link is perfect again. As soon
+as the boat is heard again, MCS says so (green *CONNECTED* banner, a sound; 2026-12-06). Then
+**any command takes control back at once** (owner, 2026-12-06):
 
-- press **Take back control** once: the boat stops where it is, the run stays paused, the motors
+- an **arrow key**, a **Manual Target** click or **Continue Original Mission**: the guardian gives
+  the boat back and your command drives it;
+- **Take back control** (one press): the boat stops where it is, the run stays paused, the motors
   come back on. Press **Continue Original Mission** to go on;
 - **Turn OFF** in the GUARDIAN box does the same.
 
-If nobody presses it, the boat finishes the way home and waits there.
+If nobody does anything, the boat finishes the way home and waits there (LOITER).
+
+**A new session while the guardian drives** (after Turn Off Connection → Keep ON, or an MCS
+restart): the session takes the thrusters at connection and the guardian stands down. MCS then
+holds the boat where it is with the motors on and tells you (*CONNECTED — the guardian handed the
+boat back*): no E-STOP / Release / Override dance any more.
 
 ### The operator always wins
 
