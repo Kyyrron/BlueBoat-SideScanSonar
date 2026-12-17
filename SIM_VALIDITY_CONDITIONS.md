@@ -117,6 +117,8 @@ Simulator v1.1 (owner orders, sessions 14 and 16; pending the owner's signature,
 
 Code digest v1.1: `ed13b523d1be4f07`; **engine digest `40764206ab14c647`** (the engine digest covers `worldgen/`; of its 86 files only `world_folder.py` differs from v1.0's `ffacf236faa57010`); generator digest `6a6e3de4e4dfa21c`. The renderer, ray-cast engine, sea, materials, object geometry, profiles and plant are unchanged (profile and sea-preset digests as above), and every recorded world rebuilds with the same content digest (`~/ros2_ws/sim_runs/worldgen_v11/regression/`, `~/ros2_ws/sim_runs/worldgen_v12/regression/`). Runs may use v1.0 (`cc29e08780aac4cd`) or v1.1; results from v1.0 and v1.1 worlds are comparable. The population model is not part of the frozen simulator: a result names the model version and the world's content digest.
 
+ROS isolation (owner order, 2026-12-11): the three ROS nodes of the simulator (`ros/*_node.py`) set `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` at start, and nothing else. Code digest since then: `9c91ee605328249f`; the engine digest, the generator and every result are unchanged.
+
 ## 8. When this file changes
 
 Only when new field data arrives (a harbour day with known objects at 5 to 7 m would test the aspect response and
